@@ -1,3 +1,4 @@
-discord.py
-aiohttp
-aiomysql
+discord.py>=2.3
+aiohttp>=3.9
+aiomysql>=0.2.0
+Pillow>=10.0

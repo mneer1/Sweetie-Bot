@@ -1,57 +1,134 @@
+# Sweetie Bot v2
 
-An advanced Discord moderation and automation bot built with discord.py. It automatically fetches artwork from Derpibooru, filters content dynamically based on custom tags, and routes them through an interactive admin review queue before publishing to public channels.
+بوت Discord (discord.py) يجلب صور **Derpibooru** تلقائياً، يفلترها بالتاغات وقواعد إضافية، ثم يعرضها على الإدارة بأزرار **قبول ✅ / رفض ❌**، وما يُقبل يُنشر في القناة العامة عبر Webhook.
 
-Features
-Automated Content Scraper: Periodically checks for new media matching specific criteria.
+## كيف تعمل الفلترة (وسبب أن مشكلة الـ 260 حرفاً انتهت)
 
-Dynamic Tag Control: Whitelist or blacklist tags on-the-fly using chat commands.
+النسخة القديمة كانت تضع كل التاغات المحظورة في رابط الطلب، فإذا طال الرابط فشل الطلب كله. الآن:
 
-Interactive Approvals: Buttons for Admins to Approve (✅) or Deny (❌) posts directly from Discord.
+1. **الخادم** يتلقى استعلاماً **قصيراً دائماً** (حد افتراضي 180 حرفاً): `safe` + مؤشر `id.gt` + أكثر التاغات المحظورة رفضاً مما يتسع.
+2. **داخل البوت** كل صورة تصل مع قائمة تاغاتها كاملة، فتُقارَن بالذاكرة (`set`) - آلاف التاغات بلا مشكلة (اختبار: 5000 تاغ × 500 صورة أقل من نصف ثانية).
+3. ما لم يتسع في الرابط **يُطبَّق هنا أيضاً**، فالرابط القصير مجرد تحسين للسرعة وليس شرطاً للصحة.
 
-Action Logs & Statistics: Automatically logs which admin took action and saves metrics locally to stats.json.
+ترتيب الطبقات (من الأرخص إلى الأغلى) لكل صورة جديدة:
 
-Modular Architecture: Utilizes Discord Cogs to cleanly separate command categories.
+| # | الطبقة | ملاحظات |
+|---|---|---|
+| 1 | **نضج الصورة** | تنتظر `delay_minutes` (15 د) ليصحّح المجتمع التاغات |
+| 2 | **التصنيف** | يجب `safe` وبدون أي تصنيف آخر |
+| 3 | score / عدد التاغات | `min_score`, `min_tags` |
+| 4 | **تاغات محظورة** | دقيقة أو أنماط `gore*` |
+| 5 | تاغات مطلوبة | `any` (يكفي واحد) أو `all` (كلها) |
+| 6 | رافع محظور / كلمات في الوصف | `!block_uploader`, `!block_word` |
+| 7 | **Naive Bayes** | يتعلم من قراراتكم؛ يعرض خطورة 🟢🟡🔴 ويرفض تلقائياً فوق العتبة بعد تدريب كافٍ |
+| 8 | **بصمة الصورة** | لا تعود صورة رُفضت (أو نسخة مطابقة لها) |
+| 9 | **الأدمن** | قبول/رفض، مع **إعادة فحص** للتاغات لحظة القبول |
 
-SWEETIE BOT/
-│
-├── commands/                  # Bot Cogs (Modules)
-│   ├── admin.py               # Cleaning chat and latency tools
-│   ├── stats_and_legendary.py # System statistics and high-voted posts
-│   └── tags.py                # Live API tag manager
-│
-├── .gitignore                 # Prevents uploading local data (like stats.json)
-├── bot.py                     # Main application entry point
-├── CHANGELOG.md               # Version history
-├── config.py                  # Secrets, Tokens, and default tags
-├── derpibooru.py              # Dynamic API query builder
-└── requirements.txt           # Python dependencies
+لا توجد نماذج تحليل صور؛ كل شيء Python خالص، والمكتبة الوحيدة الاختيارية هي Pillow لبصمات الصور.
 
+## الحماية من حظر الموقع
 
-Setup & Installation
-Clone the repository:
+عند كل تشغيل، **قبل أي جلب**، يرسل البوت طلب فحص إلى الـ API:
 
-git clone https://github.com/yourusername/sweetie-bot.git
-cd sweetie-bot
+- نجح → يبدأ الجلب، وتُختبر دعم `id.gt` (وإلا يعمل بمؤشر داخلي).
+- حُظر (403 / 429 / صفحة تحقق Anubis / ردّ ليس JSON) → **يتوقف الجلب فقط** والأوامر الأخرى تعمل، ويعيد البوت الاختبار تلقائياً بتراجع أسّي (5 ← 10 ← 20 ... حتى ساعة)، وتصل رسالة واحدة لقناة الإدارة عند الحظر وأخرى عند العودة.
 
-Install dependencies:
-pip install -r requirements.txt
+على Railway قد تُحجب عناوين مراكز البيانات. ضع `BOT_CONTACT` في المتغيرات (يظهر في User-Agent)، وإن استمر الحظر فجرّب `DERPIBOORU_API_KEY` أو ابحث عن تواصل مع مشرفي الموقع.
 
-Configure Environment:
-Open config.py and fill in your credentials:
+## الهيكل
 
-TOKEN = "YOUR_DISCORD_BOT_TOKEN"
-WEBHOOK_URL = "YOUR_PUBLIC_CHANNEL_WEBHOOK_URL"
-ADMIN_CHANNEL_ID = 123456789012345678  # Admin review channel ID
+```
+sweetie-bot/
+├── bot.py                 # نقطة الدخول: الخطوات 1-2 (إعدادات + مكتبات) ثم يشغّل التطبيق
+├── requirements.txt  Procfile  railway.json  .env.example  .gitignore
+├── sweetie/
+│   ├── config.py          # المتغيرات (+ قارئ .env بدون مكتبات)
+│   ├── bootstrap.py       # تثبيت المكتبات الناقصة تلقائياً
+│   ├── console.py         # نقاط التحقق في الـ Terminal
+│   ├── database.py        # MySQL (pool) أو SQLite + إنشاء الجداول
+│   ├── repo.py            # كل استعلامات القاعدة
+│   ├── settings.py        # إعدادات تُغيَّر مباشرة بـ !set
+│   ├── derpibooru.py      # عميل الـ API + قاطع الحظر + preflight + باني الاستعلام (مكان واحد)
+│   ├── filters.py         # قواعد الفلترة في الذاكرة
+│   ├── bayes.py           # Naive Bayes
+│   ├── imagehash.py       # بصمات الصور (Pillow اختياري)
+│   ├── pipeline.py        # دورة الجلب (بلا اعتماد على Discord = قابلة للاختبار)
+│   ├── review.py          # الـ embed والأزرار الدائمة وقرار القبول/الرفض
+│   ├── app.py             # البوت + الخطوات 3-10
+│   └── cogs/ fetcher.py admin.py tags.py stats.py legendary.py
+└── tests/                 # 50 اختباراً بلا شبكة:  python -m unittest discover -s tests
+```
 
-Run the Bot:
-python bot.py
+## التشغيل على Railway
 
-| Command | Permission | Description |
-| :--- | :--- | :--- |
-| `!add_tag <tag>` | Administrator | Adds a tag to the safe inclusion list. |
-| `!block_tag <tag>` | Administrator | Adds a tag to the exclusion filter list. |
-| `!show_tags` | Manage Messages | Displays current inclusion and exclusion filters. |
-| `!clear <1-100>` | Manage Messages | Clears a specified number of messages from the channel. |
-| `!stats` | Manage Messages | Displays overall review statistics and admin performance leaderboard. |
-| `!legendary` | Everyone | Fetches a random highly-upvoted "Safe" post from the platform. |
-| `!test` | Everyone | Basic response test to ensure the bot is online. |   
+1. ارفع المشروع إلى GitHub (مستودع **جديد ونظيف**) وأنشئ مشروع Railway منه.
+2. أضف خدمة **MySQL** في نفس المشروع وصِلها بخدمة البوت (تظهر متغيرات `MYSQLHOST...` تلقائياً).
+3. في **Variables** أضف: `DISCORD_BOT_TOKEN` · `WEBHOOK_URL` · `ADMIN_CHANNEL_ID` · `BOT_CONTACT`.
+4. في Discord Developer Portal ← Bot فعّل **Message Content Intent**.
+5. انشر. راقب الـ Logs: ستجد 10 خطوات مرقّمة، وفي النهاية ورقة الأوامر.
+
+> بدون MySQL على Railway سيعمل البوت بـ SQLite لكن **تضيع البيانات عند كل نشر** (يظهر تحذير).
+
+### محلياً
+```bash
+cp .env.example .env   # املأه
+python bot.py          # يثبّت المكتبات الناقصة بنفسه عند أول تشغيل
+```
+يتطلب Python 3.10+.
+
+## المتغيرات
+
+| المتغير | افتراضي | الوصف |
+|---|---|---|
+| `DISCORD_BOT_TOKEN` | - | **مطلوب** |
+| `WEBHOOK_URL` | - | webhook القناة العامة (بدونه لا يبدأ الجلب) |
+| `ADMIN_CHANNEL_ID` | القيمة القديمة | قناة المراجعة |
+| `MYSQLHOST/PORT/USER/PASSWORD/DATABASE` أو `MYSQL_URL` | - | MySQL؛ وإلا SQLite في `SQLITE_PATH` |
+| `BOT_CONTACT` | unknown | يُضاف إلى User-Agent |
+| `DERPIBOORU_API_KEY` / `DERPIBOORU_FILTER_ID` | - | تطبيق فلتر حسابك/فلتر عام في الخادم |
+| `FETCH_INTERVAL_MIN` | 5 | دقائق بين الدورات |
+| `MAX_REVIEWS_PER_CYCLE` | 10 | حد الصور المرسلة للمراجعة في الدورة |
+| `QUERY_BUDGET` | 180 | أقصى طول لاستعلام الخادم |
+| `MIN_TAGS` · `MIN_SCORE` · `DELAY_MINUTES` · `INCLUDE_MODE` | 6 · 0 · 15 · any | قابلة للتغيير لاحقاً بـ `!set` |
+| `NB_AUTO_REJECT` · `NB_THRESHOLD` · `NB_MIN_SAMPLES` | 1 · 0.985 · 100 | الرفض التلقائي (بعد 100 قرار على الأقل و15 من كل نوع) |
+| `HASH_DISTANCE` | 4 | تسامح بصمة الصورة (من 64) |
+
+## الأوامر
+
+| الأمر | الصلاحية | الوصف |
+|---|---|---|
+| `!add_tag <تاغ>` | Admin | تاغ مطلوب (يدعم `*` و`?`) |
+| `!block_tag <تاغ>` | Admin | حظر تاغ |
+| `!block_bulk a, b, c` | Admin | حظر عدة تاغات دفعة واحدة |
+| `!remove_tag <تاغ>` | Admin | حذف من القاعدة |
+| `!show_tags` | Admin | عرض القوائم (صفحات تلقائية) |
+| `!include_mode any\|all` | Admin | منطق التاغات المطلوبة |
+| `!block_word` / `!unblock_word` | Admin | كلمات الوصف |
+| `!block_uploader` / `!unblock_uploader` | Admin | رافعون |
+| `!show_rules` · `!settings` · `!set <مفتاح> <قيمة>` | Admin | القواعد والإعدادات الحية |
+| `!stats [@عضو]` | Admin | إحصائيات عامة/لعضو + أفضل الأدمن |
+| `!risky_tags` | Admin | أكثر التاغات ارتباطاً بالرفض (ما تعلّمه البوت) |
+| `!status` | Admin | حالة الـ API، المؤشر، آخر دورة، أسباب الفلترة |
+| `!test_fetch` · `!check_db` | Admin | تشغيل دورة الآن / فحص القاعدة |
+| `!clear <1-100>` | Manage Messages | مسح رسائل |
+| `!legendary` | الجميع | صورة عشوائية عالية التصويت (بنفس الفلاتر، cooldown 8 ثوانٍ) |
+| `!ping` · `!test` | الجميع | فحص سريع |
+
+أزرار القبول/الرفض تتطلب **Manage Messages** أو Administrator.
+
+## الترحيل من النسخة القديمة
+
+- جداول `tags` و`stats` و`stats_user` كما هي: لا تحتاج ترحيلاً، وموقعك الذي يقرأ `tags` يستمر بالعمل.
+- التاغات المطلوبة القديمة كانت تُربط بـ AND؛ الآن الافتراضي `any`. لإرجاع السلوك القديم: `!include_mode all`.
+- احذف الملفات القديمة كلها (`commands/`, `db.py`, `config.py`, `stats_and_legendary.py`, `derpibooru.py`).
+- أول تشغيل يضع المؤشر عند آخر صورة موجودة، فلن تُغمر قناة الإدارة بالصور القديمة.
+
+## استكشاف الأخطاء
+
+| الأعراض | الحل |
+|---|---|
+| `Privileged intent` عند الإقلاع | فعّل Message Content Intent من بوابة المطورين |
+| تحذير الـ API محظور | انظر "الحماية من حظر الموقع" أعلاه؛ الأوامر الأخرى تعمل |
+| لا أزرار بعد إعادة التشغيل | لم تعد تحدث (أزرار دائمة)؛ الطلبات الأقدم من 60 يوماً تُنظَّف |
+| الجلب لا يبدأ | راجع تحذيرات الخطوة 9: صلاحيات القناة أو الـ Webhook |
+| البيانات تضيع على Railway | تستخدم SQLite؛ أضف خدمة MySQL |

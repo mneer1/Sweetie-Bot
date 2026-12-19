@@ -1,4 +1,8 @@
-# ملفات البيانات والإعدادات الديناميكية
-tags.json
-stats.json
-legendary_state.json
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.venv/
