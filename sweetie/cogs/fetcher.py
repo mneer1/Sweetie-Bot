@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from ..derpibooru import ApiBlocked, ApiError, download_url, pick_image_url, post_url, thumb_url
+from ..i18n import t
 from ..pipeline import Candidate, CycleStats
 from ..review import ReviewView, build_review_embed
 
@@ -61,7 +62,7 @@ class Fetcher(commands.Cog):
             except ApiError as exc:
                 log.warning("Derpibooru API error: %s", exc)
                 return None
-            log.info("cycle: %s", stats.summary())
+            log.info("cycle: %s", stats.summary("en"))
             await self._announce(blocked=not sv.client.available, reason=sv.client.last_block_reason,
                                  retry_in=sv.client.retry_in)
             return stats
@@ -73,11 +74,11 @@ class Fetcher(commands.Cog):
         try:
             if blocked and not self._announced_block:
                 self._announced_block = True
-                await channel.send(f"⚠️ Derpibooru يحظر طلبات البوت حالياً ({reason}). تم إيقاف الجلب مؤقتاً "
-                                   f"وسيُعاد اختباره تلقائياً بعد ~{int(retry_in // 60) + 1} دقيقة.")
+                await channel.send(t(self.sv.lang, "fetch.blocked_notice", reason=reason,
+                                     minutes=int(retry_in // 60) + 1))
             elif not blocked and self._announced_block:
                 self._announced_block = False
-                await channel.send("✅ عاد الاتصال بـ Derpibooru واستؤنف الجلب.")
+                await channel.send(t(self.sv.lang, "fetch.resumed"))
         except discord.HTTPException:
             pass
 
@@ -87,21 +88,21 @@ class Fetcher(commands.Cog):
         image_id = int(img["id"])
         created = await sv.repo.create_review(
             image_id=image_id,
-            uploader=img.get("uploader") or "مجهول",
-            description=(img.get("description") or "لا يوجد وصف.")[:1000],
+            uploader=img.get("uploader") or t(sv.lang, "anon"),
+            description=(img.get("description") or t(sv.lang, "review.no_desc"))[:1000],
             image_url=pick_image_url(img),
             post_url=post_url(image_id),
             download_url=download_url(img),
             thumb_url=thumb_url(img),
-            tags=cand.tags,
+            tags=cand.tags if sv.cfg.nb_enabled else [],  # tags are only kept for the learning feature
             score=int(img.get("score") or 0),
             risk=cand.risk,
         )
         if not created:
             return True
         try:
-            embed = build_review_embed(img, cand.risk, sv.nb, sv.cfg)
-            view = ReviewView(post_link=post_url(image_id), download_link=download_url(img))
+            embed = build_review_embed(img, cand.risk, sv.nb, sv.cfg, sv.lang)
+            view = ReviewView(lang=sv.lang, post_link=post_url(image_id), download_link=download_url(img))
             message = await sv.admin_channel.send(embed=embed, view=view)
         except discord.HTTPException as exc:
             log.warning("could not send review %s: %s", image_id, exc)

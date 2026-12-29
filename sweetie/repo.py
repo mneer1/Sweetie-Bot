@@ -34,6 +34,16 @@ class Repo:
         sql = self.db.upsert("state", ["skey", "sval"], "skey", "sval = ?")
         await self.db.execute(sql, (key, str(value), str(value)))
 
+    # ------------------------------------------------------------ reviewer roles
+    async def get_reviewer_roles(self) -> list[int]:
+        try:
+            return [int(x) for x in json.loads(await self.state_get("reviewer_roles", "[]") or "[]")]
+        except (ValueError, TypeError):
+            return []
+
+    async def set_reviewer_roles(self, role_ids) -> None:
+        await self.state_set("reviewer_roles", json.dumps(sorted({int(x) for x in role_ids})))
+
     # ------------------------------------------------------------------ tags
     async def get_tags(self) -> dict[str, list[str]]:
         rows = await self.db.fetchall("SELECT tag_name, tag_type FROM tags")

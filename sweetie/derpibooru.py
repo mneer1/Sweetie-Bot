@@ -20,6 +20,8 @@ try:
 except ImportError:  # pragma: no cover
     aiohttp = None
 
+from .filters import RATING_ORDER
+
 BASE_URL = "https://derpibooru.org"
 SEARCH_PATH = "/api/v1/json/search/images"
 IMAGE_PATH = "/api/v1/json/images/{id}"
@@ -82,7 +84,6 @@ class DerpiClient:
         self.consecutive_blocks = 0
         self.last_block_reason = ""
 
-    # ----------------------------------------------------------- breaker
     @property
     def available(self) -> bool:
         return self._clock() >= self.blocked_until
@@ -99,7 +100,6 @@ class DerpiClient:
         self.last_block_reason = reason
         return delay
 
-    # ------------------------------------------------------------ request
     def _params(self, params: dict[str, Any]) -> dict[str, Any]:
         out = dict(params)
         if self.api_key:
@@ -172,15 +172,14 @@ class DerpiClient:
             return None
         return data.get("image") if isinstance(data, dict) else None
 
-    # ---------------------------------------------------------- preflight
-    async def preflight(self) -> Preflight:
+    async def preflight(self, base_query: str = "safe") -> Preflight:
         t0 = time.perf_counter()
 
         def ms() -> int:
             return int((time.perf_counter() - t0) * 1000)
 
         try:
-            data = await self.search("safe", per_page=1, sd="desc")
+            data = await self.search(base_query, per_page=1, sd="desc")
         except ApiBlocked as exc:
             return Preflight(False, "blocked", exc.reason, ms(), retry_in=exc.retry_in)
         except ApiError as exc:
@@ -191,7 +190,7 @@ class DerpiClient:
         if images:
             newest = int(images[0]["id"])
             try:
-                probe = await self.search(f"safe,id.gt:{newest - 1}", per_page=5, sd="asc")
+                probe = await self.search(f"{base_query},id.gt:{newest - 1}", per_page=5, sd="asc")
                 ids = [int(i["id"]) for i in probe.get("images", [])]
                 if ids and all(i >= newest for i in ids):
                     mode = "server"
@@ -269,12 +268,23 @@ def is_wild(tag: str) -> bool:
     return "*" in tag or "?" in tag
 
 
+def rating_query(allowed_ratings) -> str:
+    """Turn a set of allowed ratings into a Derpibooru query fragment.
+    Single value -> 'safe'; multiple -> '(safe || suggestive)'."""
+    picked = set(allowed_ratings or ())
+    ratings = [r for r in RATING_ORDER if r in picked] or ["safe"]
+    if len(ratings) == 1:
+        return ratings[0]
+    return "(" + " || ".join(ratings) + ")"
+
+
 def build_server_query(rules, *, last_id: int | None = None, budget: int = 180,
                        priority: dict[str, int] | None = None) -> str:
-    """A SHORT hint for the server. Always `safe` (+ cursor); then as many exclusions as fit in `budget`
-    characters, most-rejected first. Everything that did not fit is still enforced client-side by
-    FilterRules.check(), so the length limit can no longer break filtering."""
-    parts = ["safe"]
+    """A SHORT hint for the server. Starts with the allowed ratings (+ cursor); then as many
+    exclusions as fit in `budget` characters, most-rejected first. Everything that did not fit
+    is still enforced client-side by FilterRules.check(), so the length limit cannot break
+    filtering."""
+    parts = [rating_query(getattr(rules, "allowed_ratings", ("safe",)))]
     if last_id:
         parts.append(f"id.gt:{int(last_id)}")
     used = len(",".join(parts))

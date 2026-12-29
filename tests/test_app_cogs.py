@@ -40,6 +40,16 @@ class FakeCtx:
         self.out = []
         self.guild = SimpleNamespace(get_member=lambda i: None)
         self.command = "x"
+        self.interaction = None
+        self.purged = []
+        self.channel = SimpleNamespace(purge=self._purge)
+
+    async def _purge(self, limit):
+        self.purged.append(limit)
+        return [object()] * limit
+
+    async def defer(self, **kw):
+        pass
 
     async def send(self, content=None, **kw):
         self.out.append((content, kw))
@@ -117,6 +127,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(review["image_id"], 101)
         await handle_decision(FakeInteraction(self.sv, FakeMessage(msg.id)), accepted=True)
         self.assertEqual(len(discord.Webhook.sent), 1)
+        self.assertFalse(any("Risk" in f[0] for f in msg.kw["embed"].fields))  # learning feature is off
 
     async def test_blocked_site_is_announced_once_and_loop_survives(self):
         from helpers import FakeResp
@@ -127,11 +138,11 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         n = len(self.channel.sent)
         await self.fetcher.run_once()
         self.assertEqual(len(self.channel.sent), n)  # announced only once
-        self.assertIn("يحظر", self.channel.sent[-1].content)
+        self.assertIn("blocking", self.channel.sent[-1].content)
         self.site.block = None
         self.sv.client.blocked_until = 0
         await self.fetcher.run_once()
-        self.assertIn("استؤنف", self.channel.sent[-1].content)
+        self.assertIn("resumed", self.channel.sent[-1].content)
 
     async def test_tag_commands(self):
         tags, ctx = self.bot.get_cog("Tags"), FakeCtx()
@@ -145,11 +156,11 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         await tags.remove_tag(ctx, tag="nothing")
         await tags.remove_tag(ctx, tag="y")
         t = ctx.text()
-        self.assertIn("✅ تمت إضافة التاغ المطلوب: `twilight sparkle`", t)
-        self.assertIn("موجود بالفعل", t)
-        self.assertIn("safe مطلوب دائماً", t)
-        self.assertIn("فاصلة", t)
-        self.assertIn("حظر 3 تاغ", t)
+        self.assertIn("✅ Added required tag: `twilight sparkle`", t)
+        self.assertIn("already in the required list", t)
+        self.assertIn("always required", t)
+        self.assertIn("cannot contain a comma", t)
+        self.assertIn("Blocked 3 tags", t)
         rules = self.sv.rules_store.rules
         self.assertEqual(rules.exclude.names, ("x", "z*"))
         self.assertEqual(rules.include.names, ("gore", "twilight sparkle"))
@@ -183,15 +194,45 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Derpibooru API", t)
         self.assertIn("`min_tags` = **9**", t)
         self.assertEqual(self.sv.rules_store.rules.min_tags, 9)
-        self.assertIn("✅ مقبول=1 (100%)", t)
+        self.assertIn("✅ Accepted=1 (100%)", t)
         self.assertNotIn("Traceback", t)
+
+    async def test_every_command_is_hybrid_and_synced_once(self):
+        names = set(self.bot.tree.get_commands() and [c.name for c in self.bot.tree.get_commands()])
+        expected = {"add_tag", "block_tag", "remove_tag", "block_bulk", "show_tags", "include_mode", "block_word",
+                    "unblock_word", "block_uploader", "unblock_uploader", "show_rules", "clear", "ping", "test",
+                    "test_fetch", "check_db", "status", "settings", "set", "sync", "stats", "risky_tags", "legendary",
+                    "language", "reviewer_add", "reviewer_remove", "reviewers"}
+        self.assertEqual(names, expected)
+        self.assertTrue(all(2 <= len(n) <= 32 and n == n.lower() for n in names))  # Discord naming rules
+        self.assertEqual(self.bot.tree.synced, 1)
+        self.assertEqual(await self.bot.sync_slash(), 0)  # unchanged list -> no new sync (rate limits)
+        self.assertEqual(self.bot.tree.synced, 1)
+        ctx = FakeCtx()
+        await self.bot.get_cog("Admin").sync(ctx)
+        self.assertEqual(self.bot.tree.synced, 2)
+        self.assertIn("Synced 27 commands", ctx.text())
+
+    async def test_clear_prefix_vs_slash(self):
+        admin = self.bot.get_cog("Admin")
+        ctx = FakeCtx()
+        await admin.clear(ctx, 5)
+        self.assertEqual(ctx.purged, [6])  # + the "!clear 5" message itself
+        self.assertIn("5 messages", ctx.text())
+        slash = FakeCtx()
+        slash.interaction = object()
+        await admin.clear(slash, 5)
+        self.assertEqual(slash.purged, [5])
+        self.assertIn("5 messages", slash.text())
+        await admin.clear(slash, 500)
+        self.assertEqual(slash.purged, [5])
 
     async def test_test_fetch_command(self):
         admin, ctx = self.bot.get_cog("Admin"), FakeCtx()
         await self.sv.repo.state_set("last_id", 100)
         self.site.add(make_img(101))
         await admin.test_fetch(ctx)
-        self.assertIn("أُرسلت للمراجعة 1", ctx.text())
+        self.assertIn("queued for review 1", ctx.text())
 
     async def test_legendary(self):
         leg, ctx = self.bot.get_cog("Legendary"), FakeCtx()

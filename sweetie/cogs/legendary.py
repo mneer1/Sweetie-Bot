@@ -9,6 +9,7 @@ from collections import OrderedDict, deque
 import discord
 from discord.ext import commands
 
+from ..i18n import t
 from ..derpibooru import (ApiBlocked, ApiError, build_server_query, download_url, pick_image_url, post_url)
 
 PAGE_TTL = 600  # seconds a fetched result page stays cached
@@ -25,6 +26,9 @@ class Legendary(commands.Cog):
     def sv(self):
         return self.bot.sweetie
 
+    def _t(self, key: str, /, **kw) -> str:
+        return t(self.sv.lang, key, **kw)
+
     async def _page(self, query: str, page: int) -> dict:
         key = (query, page)
         now = time.monotonic()
@@ -38,7 +42,7 @@ class Legendary(commands.Cog):
             self._pages.popitem(last=False)
         return data
 
-    @commands.command(name="legendary")
+    @commands.hybrid_command(name="legendary", description="A random highly-upvoted image")
     @commands.cooldown(1, 8, commands.BucketType.user)
     async def legendary_post(self, ctx) -> None:
         sv = self.sv
@@ -49,7 +53,7 @@ class Legendary(commands.Cog):
                 first = await self._page(query, 1)
                 total = int(first.get("total") or 0)
                 if total == 0 or not first.get("images"):
-                    await ctx.send("لم يتم العثور على صور تطابق الفلاتر الحالية.")
+                    await ctx.send(self._t("legendary.none"))
                     return
                 pages = max(1, math.ceil(min(total, sv.cfg.legendary_max_rank) / 50))
                 img = None
@@ -61,23 +65,23 @@ class Legendary(commands.Cog):
                         img = random.choice(pool)
                         break
             except ApiBlocked as exc:
-                await ctx.send(f"⛔ الموقع يحظر الطلبات مؤقتاً. حاول بعد {int(exc.retry_in // 60) + 1} دقيقة.")
+                await ctx.send(self._t("legendary.blocked", minutes=int(exc.retry_in // 60) + 1))
                 return
             except ApiError as exc:
-                await ctx.send(f"حدث خطأ في الاتصال بالموقع: {exc}")
+                await ctx.send(self._t("legendary.error", error=exc))
                 return
 
         if img is None:
-            await ctx.send("تعذّر العثور على صورة مناسبة للفلاتر الحالية، حاول مرة أخرى.")
+            await ctx.send(self._t("legendary.notfound"))
             return
         self._recent.append(img["id"])
 
         image_url = pick_image_url(img)
-        uploader = img.get("uploader") or "مجهول"
+        uploader = img.get("uploader") or self._t("anon")
         embed = discord.Embed(
-            title=f"🌟 Legendary Post | الناشر: {uploader}",
+            title=self._t("legendary.title", uploader=uploader),
             url=post_url(img["id"]),
-            description=f"Upvotes: {img.get('upvotes', 0)} | Score: {img.get('score', 0)}",
+            description=self._t("legendary.desc", upvotes=img.get("upvotes", 0), score=img.get("score", 0)),
             color=discord.Color.gold(),
         )
         if image_url:
@@ -85,7 +89,7 @@ class Legendary(commands.Cog):
         view = discord.ui.View()
         link = download_url(img)
         if link and len(link) <= 512:
-            view.add_item(discord.ui.Button(label="📥 تحميل الصورة", style=discord.ButtonStyle.link, url=link))
+            view.add_item(discord.ui.Button(label=self._t("legendary.download"), style=discord.ButtonStyle.link, url=link))
         await ctx.send(embed=embed, view=view)
 
 

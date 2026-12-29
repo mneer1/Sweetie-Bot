@@ -30,7 +30,8 @@ async def build(images, mode="server", **cfg_over):
     pipe = Pipeline(cfg=cfg, repo=repo, client=client, rules_store=rules_store, settings=settings, nb=nb, hashes=hashes)
     pipe.cursor_mode = mode
     return SimpleNamespace(cfg=cfg, db=db, repo=repo, settings=settings, rules_store=rules_store, site=site,
-                           client=client, nb=nb, hashes=hashes, pipe=pipe, session=site)
+                           client=client, nb=nb, hashes=hashes, pipe=pipe, session=site, lang="en",
+                           reviewer_roles=set())
 
 
 class Collector:
@@ -115,10 +116,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ApiBlocked):
             await s.pipe.run_cycle(Collector())
         st = await s.pipe.run_cycle(Collector())  # breaker open: no request is even attempted
-        self.assertIn("يحظر", st.skipped)
+        self.assertEqual(st.skipped, "blocked")
 
     async def test_naive_bayes_auto_reject(self):
-        s = await build([make_img(1)])
+        s = await build([make_img(1)], nb_enabled=True)
         await s.pipe.run_cycle(Collector())
         for _ in range(100):
             s.nb.learn(["safe", "pony", "cute"], True)
@@ -135,30 +136,39 @@ class FakeMessage:
     def __init__(self, mid):
         self.id = mid
         self.embeds = [discord.Embed(title="t", color=discord.Color.orange())]
-        self.edits, self.replies = [], []
+        self.replies = []
 
-    async def edit(self, **kw):
-        self.edits.append(kw)
-
-    async def reply(self, text, **kw):
+    async def reply(self, text, **kw):  # the new flow must never call this
         self.replies.append(text)
 
 
+class FakeMember:
+    def __init__(self, uid=7, admin=False, manage_guild=False, manage_messages=False, roles=()):
+        self.id, self.display_name = uid, "Admin"
+        self.guild_permissions = SimpleNamespace(administrator=admin, manage_guild=manage_guild,
+                                                 manage_messages=manage_messages)
+        self.roles = [SimpleNamespace(id=r) for r in roles]
+
+
 class FakeInteraction:
-    def __init__(self, sv, message, perms=True, uid=7):
+    def __init__(self, sv, message, user=None):
         self.client = SimpleNamespace(sweetie=sv)
-        p = SimpleNamespace(manage_messages=perms, administrator=False)
-        self.user = SimpleNamespace(id=uid, display_name="Admin", guild_permissions=p)
+        self.user = user or FakeMember(admin=True)
         self.message = message
-        self.said = []
-        self.response = SimpleNamespace(defer=self._noop, send_message=self._say)
-        self.followup = SimpleNamespace(send=self._say)
+        self.deferred = False
+        self.private, self.edited = [], []
+        self.response = SimpleNamespace(defer=self._defer, send_message=self._private)
+        self.followup = SimpleNamespace(send=self._private)
 
-    async def _noop(self, **kw):
-        pass
+    async def _defer(self, **kw):
+        self.deferred = True
 
-    async def _say(self, text, **kw):
-        self.said.append(text)
+    async def _private(self, text, **kw):
+        assert kw.get("ephemeral") is True  # anything extra we say must be private
+        self.private.append(text)
+
+    async def edit_original_response(self, **kw):
+        self.edited.append(kw)
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -181,34 +191,69 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.s.db.close()
 
-    async def test_approve_publishes_once_and_learns(self):
+    async def test_approve_is_one_single_message_edit(self):
         a = FakeInteraction(self.s, self.msg)
         await self.handle(a, accepted=True)
         self.assertEqual(len(discord.Webhook.sent), 1)
         self.assertEqual((await self.s.repo.get_review(900))["status"], "accepted")
         self.assertEqual((await self.s.repo.get_stats())["accepted"], 1)
-        self.assertEqual(self.s.nb.n_acc, 1)
-        self.assertTrue(all(b.disabled for b in self.msg.edits[0]["view"].children[:2]))
-        self.assertEqual(self.msg.edits[0]["embed"].color.value, 2)
-        # second admin clicking the same (now stale) button
-        b = FakeInteraction(self.s, self.msg, uid=8)
+        # exactly one visible result: the review message edited in place; nothing else was said
+        self.assertEqual((a.private, self.msg.replies, len(a.edited)), ([], [], 1))
+        self.assertTrue(a.deferred)
+        edit = a.edited[0]
+        self.assertTrue(all(b.disabled for b in edit["view"].children[:2]))
+        self.assertEqual(edit["embed"].footer, "✅ Approved by Admin")
+        self.assertEqual(edit["embed"].color.value, 2)
+        # a second reviewer pressing the same (stale) button gets a private notice only
+        b = FakeInteraction(self.s, self.msg, FakeMember(uid=8, admin=True))
         await self.handle(b, accepted=True)
         self.assertEqual(len(discord.Webhook.sent), 1)
-        self.assertIn("بالفعل", b.said[0])
+        self.assertIn("already handled", b.private[0])
         self.assertEqual((await self.s.repo.get_stats())["total"], 1)
 
-    async def test_deny_records_and_learns(self):
-        await self.handle(FakeInteraction(self.s, self.msg), accepted=False)
+    async def test_reject_single_message_and_learning_off_by_default(self):
+        a = FakeInteraction(self.s, self.msg)
+        await self.handle(a, accepted=False)
         self.assertEqual(discord.Webhook.sent, [])
         self.assertEqual((await self.s.repo.get_review(900))["status"], "rejected")
         self.assertEqual((await self.s.repo.get_stats())["rejected"], 1)
+        self.assertEqual((a.private, self.msg.replies), ([], []))
+        self.assertEqual(a.edited[0]["embed"].footer, "❌ Rejected by Admin")
+        self.assertEqual(self.s.nb.samples, 0)  # learning feature disabled: nothing learned
+        self.assertEqual((await self.s.repo.nb_load())[1:], (0, 0))
+
+    async def test_learning_when_enabled(self):
+        from dataclasses import replace
+
+        self.s.cfg = replace(self.s.cfg, nb_enabled=True)
+        await self.handle(FakeInteraction(self.s, self.msg), accepted=False)
         self.assertEqual(self.s.nb.n_rej, 1)
 
-    async def test_permission_denied(self):
-        a = FakeInteraction(self.s, self.msg, perms=False)
-        await self.handle(a, accepted=True)
-        self.assertEqual((await self.s.repo.get_review(900))["status"], "pending")
-        self.assertIn("للإدارة", a.said[0])
+    async def test_who_may_review(self):
+        from sweetie.permissions import can_review
+
+        cases = [
+            (FakeMember(manage_messages=True), set(), False),  # moderators alone are no longer enough
+            (FakeMember(manage_guild=True), set(), True),
+            (FakeMember(admin=True), set(), True),
+            (FakeMember(roles=[11]), set(), False),            # no reviewer role configured
+            (FakeMember(roles=[11]), {11}, True),              # configured reviewer role
+            (FakeMember(roles=[12]), {11}, False),
+            (FakeMember(admin=True), {11}, True),
+        ]
+        for user, roles, allowed in cases:
+            self.assertEqual(can_review(user, roles), allowed)
+            if not allowed:  # the button handler refuses privately and leaves the request untouched
+                self.s.reviewer_roles = roles
+                a = FakeInteraction(self.s, self.msg, user)
+                await self.handle(a, accepted=False)
+                self.assertIn("Only reviewers", a.private[0])
+                self.assertEqual(a.edited, [])
+                self.assertEqual((await self.s.repo.get_review(900))["status"], "pending")
+        self.s.reviewer_roles = {11}  # a member holding the reviewer role can really decide
+        a = FakeInteraction(self.s, self.msg, FakeMember(roles=[11]))
+        await self.handle(a, accepted=False)
+        self.assertEqual((await self.s.repo.get_review(900))["status"], "rejected")
 
     async def test_webhook_failure_releases_for_retry_without_stats(self):
         discord.Webhook.fail_with = discord.HTTPException("boom")
@@ -216,6 +261,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.handle(a, accepted=True)
         self.assertEqual((await self.s.repo.get_review(900))["status"], "pending")
         self.assertEqual((await self.s.repo.get_stats())["total"], 0)
+        self.assertIn("Publishing failed", a.private[0])
+        self.assertEqual(a.edited, [])
         discord.Webhook.fail_with = None
         await self.handle(FakeInteraction(self.s, self.msg), accepted=True)
         self.assertEqual(len(discord.Webhook.sent), 1)
@@ -229,11 +276,21 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(discord.Webhook.sent, [])
         self.assertEqual((await self.s.repo.get_review(900))["status"], "blocked")
         self.assertEqual((await self.s.repo.get_stats())["total"], 0)
+        self.assertEqual(a.private, [])
+        self.assertIn("Not published", a.edited[0]["embed"].footer)
+        self.assertIn("blocked tag", a.edited[0]["embed"].footer)
+
+    async def test_arabic_language(self):
+        self.s.lang = "ar"
+        a = FakeInteraction(self.s, self.msg)
+        await self.handle(a, accepted=True)
+        self.assertEqual(a.edited[0]["embed"].footer, "✅ تم القبول بواسطة: Admin")
+        self.assertEqual(a.edited[0]["view"].children[0].label, "قبول ✅")
 
     async def test_unknown_message(self):
         a = FakeInteraction(self.s, FakeMessage(12345))
         await self.handle(a, accepted=True)
-        self.assertIn("لا توجد بيانات", a.said[0])
+        self.assertIn("No data found", a.private[0])
 
 
 if __name__ == "__main__":

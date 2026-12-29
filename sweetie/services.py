@@ -22,3 +22,11 @@ class Services:
     admin_channel_ok: bool = False
     webhook_ok: bool = False
     admin_channel: Any = None
+    reviewer_roles: set = field(default_factory=set)
+    topgg: Any = None
+    premium: Any = None
+    backup: Any = None
+
+    @property
+    def lang(self) -> str:
+        return self.settings.language

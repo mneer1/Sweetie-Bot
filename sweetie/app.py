@@ -1,38 +1,44 @@
 """The Discord bot: startup checkpoints 3-10 (steps 1-2 are done in bot.py)."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import sys
+import time
 
 import discord
 from discord.ext import commands
 
+from .backup import Backup
 from .bayes import NaiveBayes
 from .console import console
 from .database import Database
-from .derpibooru import DerpiClient
+from .derpibooru import DerpiClient, rating_query
 from .filters import RulesStore
+from .i18n import t
 from .imagehash import HashIndex
 from .pipeline import Pipeline
+from .premium import Premium
 from .repo import Repo
 from .review import ReviewView
 from .services import Services
 from .settings import RuntimeSettings
 
 log = logging.getLogger("sweetie")
-EXTENSIONS = ("tags", "admin", "stats", "legendary", "fetcher")
+EXTENSIONS = ("tags", "admin", "stats", "legendary", "fetcher", "premium_commands")
 
 
 class SweetieBot(commands.Bot):
     def __init__(self, cfg) -> None:
         intents = discord.Intents.default()
-        intents.message_content = True  # required for !commands (enable it in the Developer Portal)
+        intents.message_content = True
         super().__init__(command_prefix=cfg.prefix, intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.cfg = cfg
         self.sweetie: Services | None = None
         self._ready_once = False
+        self._topgg_task: asyncio.Task | None = None
 
-    # ------------------------------------------------------------ steps 3-7
     async def setup_hook(self) -> None:
         import aiohttp
 
@@ -54,9 +60,6 @@ class SweetieBot(commands.Bot):
         console.ok(f"{db.backend_name} جاهزة · الجداول سليمة")
         if revived or lost or pruned:
             console.info(f"استرداد: {revived} طلب معلّق أُعيد، {lost} غير مكتمل أُعيد جلبه، {pruned} سجل قديم نُظّف")
-        if not db.mysql and cfg.on_railway:
-            console.warn("لا توجد متغيرات MySQL على Railway: يُستخدم SQLite وستضيع البيانات عند كل نشر "
-                         "(أضف خدمة MySQL أو Volume)")
 
         console.step("تحميل الفلاتر والذاكرة")
         settings = RuntimeSettings(cfg, repo)
@@ -64,28 +67,27 @@ class SweetieBot(commands.Bot):
         rules_store = RulesStore(repo, settings)
         rules = await rules_store.reload()
         nb = NaiveBayes()
-        counts, n_acc, n_rej = await repo.nb_load()
-        nb.load(counts, n_acc, n_rej)
         hashes = HashIndex()
-        hashes.load(await repo.hash_all())
+        if cfg.nb_enabled:
+            counts, n_acc, n_rej = await repo.nb_load()
+            nb.load(counts, n_acc, n_rej)
+        if cfg.hash_enabled:
+            hashes.load(await repo.hash_all())
+        reviewer_roles = set(await repo.get_reviewer_roles()) | set(cfg.reviewer_role_ids)
         c = rules.counts()
+        learning = f"تعلّم: {nb.samples} قرار" if cfg.nb_enabled else "التعلّم الآلي: معطّل"
         console.ok(f"محظورة {c['exclude']} · مطلوبة {c['include']} · كلمات {c['words']} · رافعون {c['uploaders']} "
-                   f"| تعلّم: {nb.samples} قرار | بصمات: {len(hashes)}")
-        if not hashes.enabled:
-            console.warn("Pillow غير مثبت: ميزة بصمات الصور المرفوضة معطّلة")
+                   f"| {learning} | اللغة: {settings.language} | رتب المراجعة: {len(reviewer_roles)}")
 
         console.step("فحص وصول Derpibooru API (قبل أي جلب)")
         client = DerpiClient(session, user_agent=cfg.user_agent, api_key=cfg.api_key, filter_id=cfg.filter_id)
-        pf = await client.preflight()
+        pf = await client.preflight(base_query=rating_query(settings.allowed_ratings_tuple))
         if pf.ok:
             console.ok(f"الـ API متاح · {pf.latency_ms}ms · مؤشر الجلب: {pf.cursor_mode}")
-            if pf.note:
-                console.warn(pf.note)
         elif pf.state == "blocked":
-            console.warn(f"Derpibooru يحظر الطلب ({pf.detail}). الجلب موقوف وسيُعاد الاختبار تلقائياً بعد "
-                         f"~{int(pf.retry_in // 60) + 1} دقيقة، والأوامر الأخرى تعمل.")
+            console.warn(f"Derpibooru يحظر الطلب ({pf.detail}). الجلب موقوف مؤقتاً.")
         else:
-            console.warn(f"تعذّر فحص الـ API: {pf.detail}. سيُعاد المحاولة مع أول دورة جلب.")
+            console.warn(f"تعذّر فحص الـ API: {pf.detail}")
 
         async def fetch_bytes(url: str, limit: int = 2_000_000) -> bytes | None:
             try:
@@ -101,8 +103,27 @@ class SweetieBot(commands.Bot):
         pipeline = Pipeline(cfg=cfg, repo=repo, client=client, rules_store=rules_store, settings=settings,
                             nb=nb, hashes=hashes, fetch_bytes=fetch_bytes)
         pipeline.cursor_mode = pf.cursor_mode
-        self.sweetie = Services(cfg=cfg, db=db, repo=repo, session=session, client=client, settings=settings,
-                                rules_store=rules_store, nb=nb, hashes=hashes, pipeline=pipeline)
+
+        premium = Premium(repo=repo, cfg=cfg)
+        backup = Backup(db=db, cfg=cfg)
+
+        self.sweetie = Services(
+            cfg=cfg, db=db, repo=repo, session=session, client=client, settings=settings,
+            rules_store=rules_store, nb=nb, hashes=hashes, pipeline=pipeline,
+            reviewer_roles=reviewer_roles, premium=premium, backup=backup,
+        )
+
+        # top.gg
+        from .topgg import TopGG
+        topgg = TopGG(
+            token=cfg.topgg_token,
+            bot_id=cfg.topgg_bot_id,
+            webhook_auth=cfg.topgg_webhook_auth,
+            webhook_port=cfg.topgg_webhook_port,
+            on_vote=self._on_topgg_vote,
+        )
+        await topgg.start()
+        self.sweetie.topgg = topgg
 
         console.step("تحميل ملفات الأوامر (Cogs)")
         loaded, failed = [], []
@@ -119,11 +140,27 @@ class SweetieBot(commands.Bot):
         else:
             console.ok(f"تم تحميل {len(loaded)} ملفات: {', '.join(loaded)}")
 
+        try:
+            synced = await self.sync_slash()
+            if synced:
+                console.info(f"قائمة أوامر / حُدّثت: {synced} أمر")
+        except Exception as exc:
+            console.warn(f"تعذّرت مزامنة أوامر / ({exc})")
+
         console.step("تسجيل أزرار المراجعة الدائمة")
         self.add_view(ReviewView())
         console.ok("الأزرار ستعمل حتى بعد إعادة التشغيل")
 
-    # ------------------------------------------------------------ steps 8-10
+    async def sync_slash(self, force: bool = False) -> int:
+        names = sorted(c.name for c in self.tree.get_commands())
+        digest = hashlib.sha1(",".join(names).encode()).hexdigest()[:12]
+        repo = self.sweetie.repo
+        if not force and await repo.state_get("slash_hash") == digest:
+            return 0
+        await self.tree.sync()
+        await repo.state_set("slash_hash", digest)
+        return len(names)
+
     async def on_ready(self) -> None:
         if self._ready_once:
             return
@@ -155,42 +192,95 @@ class SweetieBot(commands.Bot):
                 console.ok("الـ Webhook صالح")
             except Exception as exc:
                 console.warn(f"الـ Webhook غير صالح: {exc}")
-        else:
-            console.warn("لا يوجد WEBHOOK_URL")
 
         console.step("تشغيل مهمة الجلب")
         fetcher = self.get_cog("Fetcher")
         if fetcher is not None and sv.admin_channel_ok and sv.webhook_ok:
             fetcher.start()
-            state = "متاح" if sv.client.available else "موقوف مؤقتاً (محظور)"
+            state = "متاح" if sv.client.available else "موقوف مؤقتاً"
             console.ok(f"الجلب كل {cfg.fetch_interval_min:g} دقيقة · الـ API {state}")
         else:
-            console.warn("مهمة الجلب لم تبدأ (قناة الإدارة أو الـ Webhook أو ملف الجلب غير جاهز)")
+            console.warn("مهمة الجلب لم تبدأ")
+
+        if sv.topgg and sv.topgg.enabled:
+            if not sv.topgg.bot_id:
+                sv.topgg.bot_id = self.user.id
+            await sv.topgg.post_stats(len(self.guilds))
+            self._topgg_task = asyncio.create_task(self._topgg_stats_loop())
+            console.info(f"top.gg: الإحصائيات ستُرسل كل 30 دقيقة ({len(self.guilds)} سيرفر)")
+
+        if sv.premium and sv.premium.enabled:
+            console.info("Dodo Payments: جاهز (التحقق عبر API عند /redeem)")
+        else:
+            console.warn("Dodo Payments معطّل (DODO_API_KEY غير مضبوط)")
+
+        if sv.backup and sv.backup.enabled:
+            sv.backup.start()
+            console.info(f"النسخ الاحتياطي إلى R2: كل {cfg.backup_interval_min} دقيقة")
+        else:
+            console.warn("النسخ الاحتياطي معطّل (R2 غير مضبوط)")
+
         console.done()
 
-    # ---------------------------------------------------------------- errors
+    async def _topgg_stats_loop(self) -> None:
+        try:
+            while not self.is_closed():
+                await asyncio.sleep(1800)
+                sv = self.sweetie
+                if sv and sv.topgg and sv.topgg.enabled:
+                    await sv.topgg.post_stats(len(self.guilds))
+        except asyncio.CancelledError:
+            return
+
+    async def _on_topgg_vote(self, vote) -> None:
+        sv = self.sweetie
+        if sv is not None:
+            await sv.repo.state_set(f"topgg_vote:{vote.user_id}", int(time.time()))
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        sv = self.sweetie
+        if sv and sv.topgg and sv.topgg.enabled:
+            await sv.topgg.post_stats(len(self.guilds))
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        sv = self.sweetie
+        if sv and sv.topgg and sv.topgg.enabled:
+            await sv.topgg.post_stats(len(self.guilds))
+
     async def on_command_error(self, ctx, error) -> None:
+        lang = self.sweetie.lang if self.sweetie else "en"
         if isinstance(error, commands.CommandNotFound):
             return
         if isinstance(error, commands.CommandInvokeError):
             log.error("command %s failed", ctx.command, exc_info=error.original)
-            await ctx.send("❌ حدث خطأ غير متوقع أثناء تنفيذ الأمر، تم تسجيله.")
+            await ctx.send(t(lang, "err.unexpected"))
         elif isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
-            await ctx.send("⛔ ليس لديك صلاحية استخدام هذا الأمر.")
+            await ctx.send(t(lang, "err.no_permission"))
         elif isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(f"⚠️ ينقصك المعامل `{error.param.name}`. اكتب `{self.cfg.prefix}help {ctx.command}`")
+            await ctx.send(t(lang, "err.missing_arg", name=error.param.name, prefix=self.cfg.prefix, command=ctx.command))
         elif isinstance(error, (commands.BadArgument, commands.UserInputError)):
-            await ctx.send("⚠️ قيمة غير صالحة. تحقق من صيغة الأمر.")
+            await ctx.send(t(lang, "err.bad_arg"))
         elif isinstance(error, commands.CommandOnCooldown):
-            await ctx.send(f"⏳ انتظر {error.retry_after:.0f} ثانية.")
+            await ctx.send(t(lang, "err.cooldown", seconds=f"{error.retry_after:.0f}"))
         else:
             log.error("unhandled command error", exc_info=error)
 
     async def close(self) -> None:
-        await super().close()
         sv = self.sweetie
         if sv:
             try:
+                await sv.repo.set_mode("readonly", reason="shutdown")
+                if sv.backup:
+                    await sv.backup.stop()
+            except Exception:
+                log.exception("shutdown backup failed")
+        await super().close()
+        if sv:
+            try:
+                if self._topgg_task and not self._topgg_task.done():
+                    self._topgg_task.cancel()
+                if sv.topgg:
+                    await sv.topgg.close()
                 await sv.session.close()
                 await sv.db.close()
             except Exception:
@@ -202,8 +292,8 @@ def run(cfg) -> None:
     try:
         bot.run(cfg.token, log_handler=None)
     except discord.LoginFailure:
-        console.fail("توكن Discord غير صحيح. تحقق من DISCORD_BOT_TOKEN.")
+        console.fail("توكن Discord غير صحيح.")
         sys.exit(1)
     except discord.PrivilegedIntentsRequired:
-        console.fail("فعّل MESSAGE CONTENT INTENT من Discord Developer Portal > Bot > Privileged Gateway Intents.")
+        console.fail("فعّل MESSAGE CONTENT INTENT من Developer Portal.")
         sys.exit(1)

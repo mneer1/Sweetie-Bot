@@ -1,5 +1,4 @@
-"""Async DB layer. MySQL through an aiomysql *pool* (one connection per query is gone),
-or a local SQLite file when MySQL variables are missing (local dev / tests)."""
+"""Async DB layer. MySQL/TiDB through an aiomysql pool with SSL, or local SQLite."""
 from __future__ import annotations
 
 import asyncio
@@ -22,12 +21,17 @@ class Database:
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.Lock()
 
-    # ------------------------------------------------------------ lifecycle
     async def connect(self, attempts: int = 5) -> None:
         if self.mysql:
             import aiomysql
+            import ssl as _ssl
 
             self._aiomysql = aiomysql
+            ssl_ctx = None
+            if getattr(self.cfg, "mysql_ssl", True):
+                ssl_ctx = _ssl.create_default_context()
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = _ssl.CERT_NONE  # TiDB: SSL إجباري لكن بدون تحقق صارم
             last: Exception | None = None
             for n in range(1, attempts + 1):
                 try:
@@ -42,14 +46,15 @@ class Database:
                         minsize=1,
                         maxsize=5,
                         pool_recycle=240,
-                        connect_timeout=10,
+                        connect_timeout=15,
+                        ssl=ssl_ctx,
                     )
                     break
-                except Exception as exc:  # network not ready yet on Railway cold start
+                except Exception as exc:
                     last = exc
                     await asyncio.sleep(min(2 * n, 10))
             else:
-                raise ConnectionError(f"MySQL غير متاح بعد {attempts} محاولات: {last}")
+                raise ConnectionError(f"TiDB/MySQL غير متاح بعد {attempts} محاولات: {last}")
         else:
             path = Path(self.cfg.sqlite_path)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,13 +75,10 @@ class Database:
                 self._conn.close()
             self._conn = None
 
-    # --------------------------------------------------------------- dialect
     def q(self, sql: str) -> str:
         return sql.replace("?", "%s") if self.mysql else sql
 
     def upsert(self, table: str, cols: list[str], key: str, update_expr: str) -> str:
-        """INSERT ... ON DUPLICATE/CONFLICT UPDATE. `update_expr` may contain '?' placeholders;
-        parameters = insert values followed by the update values."""
         names = ", ".join(cols)
         marks = ", ".join("?" for _ in cols)
         if self.mysql:
@@ -89,7 +91,6 @@ class Database:
         verb = "INSERT IGNORE" if self.mysql else "INSERT OR IGNORE"
         return f"{verb} INTO {table} ({names}) VALUES ({marks})"
 
-    # ----------------------------------------------------------------- calls
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
         return await self._run(sql, params, "exec")
 
@@ -137,7 +138,6 @@ class Database:
                     raise
                 await asyncio.sleep(0.3)
 
-    # --------------------------------------------------------------- sqlite
     def _sqlite_run(self, sql: str, params: tuple, mode: str):
         with self._lock:
             cur = self._conn.execute(sql, params)
@@ -159,15 +159,12 @@ class Database:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    # ---------------------------------------------------------------- schema
     async def init_schema(self) -> None:
         tail = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" if self.mysql else ""
         tables = [
-            # الجداول القديمة (متوافقة مع قاعدتك الحالية وموقعك): tags / stats / stats_user
             f"CREATE TABLE IF NOT EXISTS tags (tag_name VARCHAR(255) NOT NULL PRIMARY KEY, tag_type VARCHAR(16) NOT NULL){tail}",
             f"CREATE TABLE IF NOT EXISTS stats (id INT NOT NULL PRIMARY KEY, total INT DEFAULT 0, accepted INT DEFAULT 0, rejected INT DEFAULT 0){tail}",
             f"CREATE TABLE IF NOT EXISTS stats_user (user_id BIGINT NOT NULL PRIMARY KEY, total INT DEFAULT 0, accepted INT DEFAULT 0, rejected INT DEFAULT 0){tail}",
-            # جداول جديدة
             f"CREATE TABLE IF NOT EXISTS state (skey VARCHAR(64) NOT NULL PRIMARY KEY, sval TEXT){tail}",
             f"CREATE TABLE IF NOT EXISTS blocked_words (word VARCHAR(255) NOT NULL PRIMARY KEY){tail}",
             f"CREATE TABLE IF NOT EXISTS blocked_uploaders (name VARCHAR(255) NOT NULL PRIMARY KEY){tail}",
@@ -178,6 +175,18 @@ class Database:
                 "image_id BIGINT NOT NULL PRIMARY KEY, message_id BIGINT NULL UNIQUE, status VARCHAR(16) NOT NULL, "
                 "uploader VARCHAR(255), description TEXT, image_url TEXT, post_url VARCHAR(255), download_url TEXT, "
                 "thumb_url TEXT, tags TEXT, score INT DEFAULT 0, risk DOUBLE DEFAULT 0, created_at BIGINT NOT NULL"
+                f"){tail}"
+            ),
+            # جدول التفعيل (جديد) - يُخزَّن فيه تجزئة المفتاح فقط
+            (
+                "CREATE TABLE IF NOT EXISTS licenses ("
+                "key_hash VARCHAR(64) NOT NULL PRIMARY KEY, "
+                "guild_id BIGINT NULL, "
+                "plan VARCHAR(32) NOT NULL DEFAULT 'premium', "
+                "expires_at BIGINT NULL, "
+                "created_at BIGINT NOT NULL, "
+                "redeemed_at BIGINT NULL, "
+                "source VARCHAR(32) NOT NULL DEFAULT 'dodo'"
                 f"){tail}"
             ),
         ]

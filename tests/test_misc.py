@@ -50,8 +50,10 @@ class MiscTests(unittest.TestCase):
 
     def test_settings_validation(self):
         self.assertEqual(parse_value("min_tags", "12"), 12)
+        self.assertEqual(parse_value("language", "AR"), "ar")
         self.assertIs(parse_value("nb_auto_reject", "off"), False)
-        for key, bad in (("min_tags", "-1"), ("include_mode", "x"), ("nb_threshold", "2"), ("zzz", "1")):
+        for key, bad in (("min_tags", "-1"), ("include_mode", "x"), ("nb_threshold", "2"), ("zzz", "1"),
+                         ("language", "fr"), ("min_tags", "abc")):
             with self.assertRaises(ValueError):
                 parse_value(key, bad)
 

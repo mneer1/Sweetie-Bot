@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
-from .derpibooru import build_server_query, image_age_minutes, image_tags, thumb_url
+from .derpibooru import build_server_query, image_age_minutes, image_tags, rating_query, thumb_url
+from .i18n import t
 from .imagehash import dhash_bytes
 
 
@@ -34,30 +35,31 @@ class CycleStats:
     capped: bool = False
     initialized: int = 0
     skipped: str = ""
+    skipped_secs: int = 0
     filtered: Counter = field(default_factory=Counter)
 
-    def summary(self) -> str:
+    def summary(self, lang: str = "en") -> str:
         if self.skipped:
-            return f"تخطّي الدورة ({self.skipped})"
+            return t(lang, "cycle.skipped", seconds=self.skipped_secs)
         if self.initialized:
-            return f"تهيئة المؤشر عند الصورة {self.initialized} (لن تُرسل الصور القديمة)"
+            return t(lang, "cycle.init", id=self.initialized)
         filt = sum(self.filtered.values())
-        parts = [f"جُلبت {self.fetched}", f"أُرسلت للمراجعة {self.delivered}", f"فُلترت {filt}"]
+        parts = [t(lang, "cycle.fetched", n=self.fetched), t(lang, "cycle.queued", n=self.delivered),
+                 t(lang, "cycle.filtered", n=filt)]
         if self.auto_rejected:
-            parts.append(f"رفض تلقائي {self.auto_rejected}")
+            parts.append(t(lang, "cycle.auto_rejected", n=self.auto_rejected))
         if self.hash_rejected:
-            parts.append(f"مكررة من مرفوضة {self.hash_rejected}")
+            parts.append(t(lang, "cycle.hash_rejected", n=self.hash_rejected))
         if self.waiting:
-            parts.append(f"بانتظار النضج {self.waiting}")
+            parts.append(t(lang, "cycle.waiting", n=self.waiting))
         if self.duplicates:
-            parts.append(f"مكررة {self.duplicates}")
+            parts.append(t(lang, "cycle.duplicates", n=self.duplicates))
         if self.capped:
-            parts.append("بلغت حد الدورة")
+            parts.append(t(lang, "cycle.capped"))
         if self.errors:
-            parts.append(f"أخطاء {self.errors}")
+            parts.append(t(lang, "cycle.errors", n=self.errors))
         if filt:
-            reasons = ", ".join(f"{k}:{v}" for k, v in self.filtered.most_common(4))
-            parts.append(f"[{reasons}]")
+            parts.append("[" + ", ".join(f"{k}:{v}" for k, v in self.filtered.most_common(4)) + "]")
         return " | ".join(parts)
 
 
@@ -83,12 +85,13 @@ class Pipeline:
         self.last_run: datetime | None = None
 
     async def _newest_id(self) -> int:
-        data = await self.client.search("safe", per_page=1, sd="desc")
+        ratings = getattr(self.rules_store.rules, "allowed_ratings", ("safe",))
+        data = await self.client.search(rating_query(ratings), per_page=1, sd="desc")
         images = data.get("images") or []
         return int(images[0]["id"]) if images else 0
 
     async def _hash_check(self, img: dict) -> tuple[int | None, bool]:
-        if not (self.fetch_bytes and self.hashes.enabled and len(self.hashes)):
+        if not (self.cfg.hash_enabled and self.fetch_bytes and self.hashes.enabled and len(self.hashes)):
             return None, False
         url = thumb_url(img)
         if not url:
@@ -109,7 +112,8 @@ class Pipeline:
         st = CycleStats()
         self.last_stats, self.last_run = st, self._now()
         if not self.client.available:
-            st.skipped = f"الموقع يحظر الطلبات، إعادة المحاولة بعد {int(self.client.retry_in)}ث"
+            st.skipped = "blocked"
+            st.skipped_secs = int(self.client.retry_in)
             return st
 
         await self.rules_store.reload()
@@ -164,13 +168,15 @@ class Pipeline:
                         continue
 
                     tags = image_tags(img)
-                    risk = self.nb.risk(tags)
-                    if (self.settings.nb_auto_reject and self.nb.ready(self.cfg.nb_min_samples)
-                            and risk >= self.settings.nb_threshold):
-                        st.auto_rejected += 1
-                        self.filter_totals["nb_risk"] += 1
-                        last_id = iid
-                        continue
+                    risk = 0.0
+                    if self.cfg.nb_enabled:  # learning feature (disabled by default)
+                        risk = self.nb.risk(tags)
+                        if (self.settings.nb_auto_reject and self.nb.ready(self.cfg.nb_min_samples)
+                                and risk >= self.settings.nb_threshold):
+                            st.auto_rejected += 1
+                            self.filter_totals["nb_risk"] += 1
+                            last_id = iid
+                            continue
 
                     hash_value, similar = await self._hash_check(img)
                     if similar:

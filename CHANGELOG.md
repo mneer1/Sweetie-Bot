@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.2.0 - 2026-12-28  (Phase 1)
+
+### Added
+- **English by default, Arabic optional.** Every message the bot sends comes from translation catalogs (`sweetie/locales/en.json`, `ar.json`). Switch with `/language en|ar` (or `DEFAULT_LANGUAGE`). Slash-command descriptions stay English because Discord has no Arabic interface language.
+- **Reviewer roles:** `/reviewer_add`, `/reviewer_remove`, `/reviewers` (`REVIEWER_ROLE_IDS` also supported). Administrators and members with Manage Server can always review.
+- `docs/FILTERING.md`: a full explanation of how blocking, the `safe` tag and every other filter work.
+- Tests for translations (identical keys/placeholders, every key used in code exists), reviewer permissions and the single-message flow (66 tests total).
+
+### Changed
+- **One message on approve/reject:** the review message is edited in place (buttons disabled, reviewer shown in the footer). The private confirmation and the public reply are gone; private messages only appear for errors.
+- **Learning (Naive Bayes) and image hashes are disabled by default** (`NB_ENABLED`, `HASH_ENABLED`). The code and tables stay. While disabled: no risk field, no learning, no tags stored in the review table, no thumbnail downloads, learning settings hidden.
+- `Manage Messages` alone no longer allows approving/rejecting; set a reviewer role if moderators need it.
+- Filter verdict details are language-neutral and translated where shown.
+
+### Fixed
+- Found by the new tests: a keyword clash in the translation helper (`key=`) that would have broken `/set`.
+
+
+## v2.1.0 - 2026-12-19
+
+### Added
+- **أوامر Slash**: كل الأوامر أصبحت هجينة، تعمل بـ `!` وتظهر في قائمة `/` مع وصف عربي (الإدارية منها تُخفى عن غير الأدمن حيث يدعم Discord ذلك).
+- مزامنة تلقائية لقائمة `/` عند الإقلاع **فقط إذا تغيّرت الأوامر** (Discord يحدّ عدد المزامنات)، وأمر `!sync` / `/sync` للمزامنة اليدوية.
+- `/include_mode` يعرض الخيارين any/all كقائمة اختيار.
+
+### Changed
+- `!clear` تعمل صحيحاً في الحالتين (لا تحذف رسالة زائدة عند استخدام `/clear`).
+
 ## v2.0.0 - 2026-12-19  (إعادة بناء كاملة)
 
 ### Added

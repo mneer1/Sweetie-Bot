@@ -98,6 +98,10 @@ class Member:
     pass
 
 
+class Role:
+    pass
+
+
 class Webhook:
     sent: list = []
     fail_with = None
