@@ -41,6 +41,7 @@ class CommandOnCooldown(CommandError):
 
 class BucketType:
     user = 1
+    guild = 2
 
 
 class Cog:
@@ -49,12 +50,15 @@ class Cog:
         return lambda f: f
 
 
-def command(name=None, **kw):
+def _prefix_command(name=None, **kw):
     def deco(fn):
-        fn.__command_name__ = name or fn.__name__
+        fn.__prefix_name__ = name or fn.__name__
         return fn
 
     return deco
+
+
+command = _prefix_command
 
 
 def hybrid_command(name=None, description=None, **kw):
@@ -70,6 +74,18 @@ def has_permissions(**kw):
     return lambda fn: fn
 
 
+class NoPrivateMessage(CheckFailure):
+    pass
+
+
+class NotOwner(CheckFailure):
+    pass
+
+
+def is_owner():
+    return lambda fn: fn
+
+
 def cooldown(*a, **k):
     return lambda fn: fn
 
@@ -77,6 +93,10 @@ def cooldown(*a, **k):
 class _Tree:
     def __init__(self):
         self.names, self.synced = [], 0
+
+    def remove_command(self, name):
+        if name in self.names:
+            self.names.remove(name)
 
     def get_commands(self):
         return [SimpleNamespace(name=n) for n in self.names]
@@ -92,6 +112,21 @@ class Bot:
         self.cogs, self.views, self.user = {}, [], "SweetieTest#0001"
         self.guilds, self.latency, self.channels = [], 0.042, {}
         self.tree = _Tree()
+
+    def add_check(self, fn):
+        pass
+
+    def remove_command(self, name):
+        for cog in self.cogs.values():
+            fn = getattr(type(cog), name, None)
+        if name in self.tree.names:
+            self.tree.names.remove(name)
+
+    def get_command(self, name):
+        return SimpleNamespace(signature="") if name in self.tree.names else None
+
+    def get_guild(self, gid):
+        return next((c.guild for c in self.channels.values() if c.guild.id == gid), None)
 
     async def add_cog(self, cog):
         self.cogs[type(cog).__name__] = cog

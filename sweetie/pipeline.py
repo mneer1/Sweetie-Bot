@@ -5,6 +5,7 @@ Naive-Bayes risk -> perceptual-hash blocklist -> handler (sends to the admin cha
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from typing import Awaitable, Callable
 from .derpibooru import build_server_query, image_age_minutes, image_tags, rating_query, thumb_url
 from .i18n import t
 from .imagehash import dhash_bytes
+from .policy import undeliverable
 
 
 @dataclass
@@ -84,9 +86,9 @@ class Pipeline:
         self.last_stats: CycleStats | None = None
         self.last_run: datetime | None = None
 
-    async def _newest_id(self) -> int:
+    async def _newest_id(self, client) -> int:
         ratings = getattr(self.rules_store.rules, "allowed_ratings", ("safe",))
-        data = await self.client.search(rating_query(ratings), per_page=1, sd="desc")
+        data = await client.search(rating_query(ratings), per_page=1, sd="desc")
         images = data.get("images") or []
         return int(images[0]["id"]) if images else 0
 
@@ -108,19 +110,73 @@ class Pipeline:
         st.filtered[reason] += 1
         self.filter_totals[reason] += 1
 
-    async def run_cycle(self, handler: Handler) -> CycleStats:
+    async def _backfill(self, st: CycleStats, rules, handler: Handler, client) -> bool:
+        """Deliver the newest EXISTING matches. Returns False if delivery failed (retry next cycle)."""
+        q = build_server_query(rules, budget=self.cfg.query_budget, priority=self.nb.rejected_counts())
+        data = await client.search(q, per_page=self.cfg.per_page, sd="desc")
+        raw = [i for i in data.get("images") or [] if isinstance(i, dict) and str(i.get("id", "")).isdigit()]
+        st.fetched += len(raw)
+        for img in raw:
+            if st.delivered >= self.cfg.max_reviews_per_cycle:
+                st.capped = True
+                break
+            age = image_age_minutes(img, self._now())
+            if age is not None and age < float(self.settings.delay_minutes):
+                st.waiting += 1
+                continue
+            verdict = rules.check(img)
+            if not verdict.ok:
+                self._count(st, verdict.reason)
+                continue
+            if undeliverable(image_tags(img)):
+                self._count(st, "rating")
+                continue
+            if await self.repo.review_exists(int(img["id"])):
+                st.duplicates += 1
+                continue
+            tags = image_tags(img)
+            risk = self.nb.risk(tags) if self.cfg.nb_enabled else 0.0
+            if (self.cfg.nb_enabled and self.settings.nb_auto_reject and self.nb.ready(self.cfg.nb_min_samples)
+                    and risk >= self.settings.nb_threshold):
+                st.auto_rejected += 1
+                continue
+            hash_value, similar = await self._hash_check(img)
+            if similar:
+                st.hash_rejected += 1
+                continue
+            if not await handler(Candidate(img, tags, risk, hash_value)):
+                st.errors += 1
+                return False
+            st.delivered += 1
+        return True
+
+    async def run_cycle(self, handler: Handler, client=None) -> CycleStats:
+        client = client or self.client
         st = CycleStats()
         self.last_stats, self.last_run = st, self._now()
-        if not self.client.available:
+        if not client.available:
             st.skipped = "blocked"
-            st.skipped_secs = int(self.client.retry_in)
+            st.skipped_secs = int(client.retry_in)
             return st
 
         await self.rules_store.reload()
         rules = self.rules_store.rules
         last_id = int(await self.repo.state_get("last_id", "0") or 0)
+        sig = hashlib.sha1(repr((rules.include.names, rules.include_mode, rules.allowed_ratings,
+                                 rules.min_tags, rules.min_score)).encode()).hexdigest()[:16]
+        if await self.repo.state_get("rules_sig") != sig:
+            if await self._backfill(st, rules, handler, client):
+                await self.repo.state_set("rules_sig", sig)
+            if last_id <= 0:
+                newest = await self._newest_id(client)
+                if newest:
+                    await self.repo.state_set("last_id", newest)
+                    if not st.delivered:
+                        st.initialized = newest
+            return st
+
         if last_id <= 0:
-            newest = await self._newest_id()
+            newest = await self._newest_id(client)
             if newest:
                 await self.repo.state_set("last_id", newest)
                 st.initialized = newest
@@ -132,13 +188,12 @@ class Pipeline:
         stop = False
         try:
             for _ in range(self.cfg.max_pages if server else 1):
-                q = build_server_query(
-                    rules,
-                    last_id=last_id if server else None,
-                    budget=self.cfg.query_budget,
-                    priority=self.nb.rejected_counts(),
-                )
-                data = await self.client.search(q, per_page=self.cfg.per_page, sd="asc" if server else "desc")
+                # No server-specific terms here: servers at the same cursor share one request,
+                # and every server's own rules are applied locally below.
+                q = rating_query(rules.allowed_ratings)
+                if server:
+                    q += f",id.gt:{int(last_id)}"
+                data = await client.search(q, per_page=self.cfg.per_page, sd="asc" if server else "desc")
                 raw = data.get("images") or []
                 st.fetched += len(raw)
                 fresh = sorted(
@@ -159,6 +214,11 @@ class Pipeline:
                     verdict = rules.check(img)
                     if not verdict.ok:
                         self._count(st, verdict.reason)
+                        last_id = iid
+                        continue
+
+                    if undeliverable(image_tags(img)):
+                        self._count(st, "rating")
                         last_id = iid
                         continue
 

@@ -11,8 +11,8 @@ class RepoTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db = Database(make_cfg())
         await self.db.connect()
-        self.repo = Repo(self.db)
-        await self.repo.ensure_rows()
+        self.bot_repo = Repo(self.db)
+        self.repo = self.bot_repo.for_guild(1)
 
     async def asyncTearDown(self):
         await self.db.close()
@@ -69,7 +69,7 @@ class RepoTests(unittest.IsolatedAsyncioTestCase):
         await self.repo.attach_message(11, 77)
         await self.repo.claim_review(77)  # crashed while processing
         await self.repo.state_set("last_id", 12)
-        revived, lost = await self.repo.recover_after_crash()
+        revived, lost = await self.bot_repo.recover_after_crash()
         self.assertEqual((revived, lost), (1, 1))
         self.assertEqual(await self.repo.state_get("last_id"), "9")
         self.assertEqual((await self.repo.get_review(77))["status"], "pending")

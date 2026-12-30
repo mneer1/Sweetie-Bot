@@ -32,6 +32,7 @@ class TopGG:
         self.on_vote = on_vote
         self._session: aiohttp.ClientSession | None = None
         self._runner: web.AppRunner | None = None
+        self._rejected = False
 
     @property
     def enabled(self) -> bool:
@@ -60,7 +61,7 @@ class TopGG:
             self._session = None
 
     async def post_stats(self, server_count: int, shard_count: int | None = None) -> bool:
-        if not (self.enabled and self.bot_id and self._session):
+        if not (self.enabled and self.bot_id and self._session) or self._rejected:
             return False
         payload = {"server_count": int(server_count)}
         if shard_count:
@@ -74,9 +75,13 @@ class TopGG:
                 if r.status == 200:
                     log.info("top.gg stats posted: %s servers", server_count)
                     return True
+                if r.status in (401, 403, 404):
+                    self._rejected = True
+                    log.info("top.gg not ready (HTTP %s): stats posting paused until restart", r.status)
+                    return False
                 log.warning("top.gg stats failed: HTTP %s %s", r.status, (await r.text())[:200])
-        except Exception:
-            log.exception("top.gg stats post failed")
+        except Exception as exc:
+            log.warning("top.gg stats post failed: %s", exc)
         return False
 
     async def has_voted(self, user_id: int) -> bool:

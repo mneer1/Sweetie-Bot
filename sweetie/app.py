@@ -10,23 +10,27 @@ import time
 import discord
 from discord.ext import commands
 
+from . import __version__
 from .backup import Backup
-from .bayes import NaiveBayes
 from .console import console
 from .database import Database
 from .derpibooru import DerpiClient, rating_query
-from .filters import RulesStore
 from .i18n import t
-from .imagehash import HashIndex
-from .pipeline import Pipeline
+from .guilds import GuildManager
 from .premium import Premium
 from .repo import Repo
 from .review import ReviewView
 from .services import Services
-from .settings import RuntimeSettings
 
 log = logging.getLogger("sweetie")
-EXTENSIONS = ("tags", "admin", "stats", "legendary", "fetcher", "premium_commands")
+EXTENSIONS = ("tags", "admin", "stats", "legendary", "fetcher", "premium_commands", "setup", "ui")
+
+
+def _server_only(ctx) -> bool:
+    """Settings belong to a server, so commands don't run in DMs (except the owner's backup tools)."""
+    if ctx.guild is None and not ctx.command.extras.get("dm_ok"):
+        raise commands.NoPrivateMessage()
+    return True
 
 
 class SweetieBot(commands.Bot):
@@ -34,6 +38,7 @@ class SweetieBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(command_prefix=cfg.prefix, intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        self.add_check(_server_only)
         self.cfg = cfg
         self.sweetie: Services | None = None
         self._ready_once = False
@@ -54,34 +59,20 @@ class SweetieBot(commands.Bot):
             await session.close()
             raise SystemExit(1)
         repo = Repo(db)
-        await repo.ensure_rows()
         revived, lost = await repo.recover_after_crash()
         pruned = await repo.prune()
         console.ok(f"{db.backend_name} جاهزة · الجداول سليمة")
         if revived or lost or pruned:
             console.info(f"استرداد: {revived} طلب معلّق أُعيد، {lost} غير مكتمل أُعيد جلبه، {pruned} سجل قديم نُظّف")
 
-        console.step("تحميل الفلاتر والذاكرة")
-        settings = RuntimeSettings(cfg, repo)
-        await settings.load()
-        rules_store = RulesStore(repo, settings)
-        rules = await rules_store.reload()
-        nb = NaiveBayes()
-        hashes = HashIndex()
-        if cfg.nb_enabled:
-            counts, n_acc, n_rej = await repo.nb_load()
-            nb.load(counts, n_acc, n_rej)
-        if cfg.hash_enabled:
-            hashes.load(await repo.hash_all())
-        reviewer_roles = set(await repo.get_reviewer_roles()) | set(cfg.reviewer_role_ids)
-        c = rules.counts()
-        learning = f"تعلّم: {nb.samples} قرار" if cfg.nb_enabled else "التعلّم الآلي: معطّل"
-        console.ok(f"محظورة {c['exclude']} · مطلوبة {c['include']} · كلمات {c['words']} · رافعون {c['uploaders']} "
-                   f"| {learning} | اللغة: {settings.language} | رتب المراجعة: {len(reviewer_roles)}")
+        console.step("تحميل السيرفرات")
+        learning = "مفعّل" if cfg.nb_enabled else "معطّل"
+        console.ok(f"سيرفرات مُعدّة: {len(await repo.configured_guilds())} · التعلّم الآلي: {learning} "
+                   "· كل سيرفر له فلاتره وإعداداته المستقلة")
 
         console.step("فحص وصول Derpibooru API (قبل أي جلب)")
         client = DerpiClient(session, user_agent=cfg.user_agent, api_key=cfg.api_key, filter_id=cfg.filter_id)
-        pf = await client.preflight(base_query=rating_query(settings.allowed_ratings_tuple))
+        pf = await client.preflight(base_query=rating_query(("safe",)))
         if pf.ok:
             console.ok(f"الـ API متاح · {pf.latency_ms}ms · مؤشر الجلب: {pf.cursor_mode}")
         elif pf.state == "blocked":
@@ -100,18 +91,13 @@ class SweetieBot(commands.Bot):
             except Exception:
                 return None
 
-        pipeline = Pipeline(cfg=cfg, repo=repo, client=client, rules_store=rules_store, settings=settings,
-                            nb=nb, hashes=hashes, fetch_bytes=fetch_bytes)
-        pipeline.cursor_mode = pf.cursor_mode
+        guilds = GuildManager(cfg=cfg, repo=repo, client=client, fetch_bytes=fetch_bytes, cursor_mode=pf.cursor_mode)
 
         premium = Premium(repo=repo, cfg=cfg)
         backup = Backup(db=db, cfg=cfg)
 
-        self.sweetie = Services(
-            cfg=cfg, db=db, repo=repo, session=session, client=client, settings=settings,
-            rules_store=rules_store, nb=nb, hashes=hashes, pipeline=pipeline,
-            reviewer_roles=reviewer_roles, premium=premium, backup=backup,
-        )
+        self.sweetie = Services(cfg=cfg, db=db, repo=repo, session=session, client=client, guilds=guilds,
+                                premium=premium, backup=backup)
 
         # top.gg
         from .topgg import TopGG
@@ -122,7 +108,10 @@ class SweetieBot(commands.Bot):
             webhook_port=cfg.topgg_webhook_port,
             on_vote=self._on_topgg_vote,
         )
-        await topgg.start()
+        try:
+            await topgg.start()
+        except Exception as exc:  # optional feature must never stop the bot
+            console.warn(f"top.gg معطّل: {exc}")
         self.sweetie.topgg = topgg
 
         console.step("تحميل ملفات الأوامر (Cogs)")
@@ -153,7 +142,7 @@ class SweetieBot(commands.Bot):
 
     async def sync_slash(self, force: bool = False) -> int:
         names = sorted(c.name for c in self.tree.get_commands())
-        digest = hashlib.sha1(",".join(names).encode()).hexdigest()[:12]
+        digest = hashlib.sha1(",".join([__version__, *names]).encode()).hexdigest()[:12]
         repo = self.sweetie.repo
         if not force and await repo.state_get("slash_hash") == digest:
             return 0
@@ -171,31 +160,14 @@ class SweetieBot(commands.Bot):
         console.step("الاتصال بـ Discord")
         console.ok(f"{self.user} · {len(self.guilds)} سيرفر · {round(self.latency * 1000)}ms")
 
-        console.step("فحص قناة الإدارة والـ Webhook")
-        try:
-            channel = self.get_channel(cfg.admin_channel_id) or await self.fetch_channel(cfg.admin_channel_id)
-            perms = channel.permissions_for(channel.guild.me)
-            missing = [n for n in ("view_channel", "send_messages", "embed_links") if not getattr(perms, n)]
-            if missing:
-                console.warn(f"ينقص البوت صلاحيات في قناة الإدارة: {', '.join(missing)}")
-            else:
-                sv.admin_channel, sv.admin_channel_ok = channel, True
-                console.ok(f"قناة الإدارة: #{getattr(channel, 'name', channel.id)}")
-        except Exception as exc:
-            console.warn(f"لا يمكن الوصول لقناة الإدارة {cfg.admin_channel_id}: {exc}")
-
-        if cfg.webhook_url:
-            try:
-                hook = discord.Webhook.from_url(cfg.webhook_url, session=sv.session)
-                await hook.fetch()
-                sv.webhook_ok = True
-                console.ok("الـ Webhook صالح")
-            except Exception as exc:
-                console.warn(f"الـ Webhook غير صالح: {exc}")
+        console.step("فحص السيرفرات ونقل البيانات القديمة")
+        await self._migrate_legacy()
+        configured = [g for g in await sv.repo.configured_guilds() if self.get_guild(g) is not None]
+        console.ok(f"{len(configured)} سيرفر جاهز للجلب · الباقي ينتظر أمر /setup من أدمن السيرفر")
 
         console.step("تشغيل مهمة الجلب")
         fetcher = self.get_cog("Fetcher")
-        if fetcher is not None and sv.admin_channel_ok and sv.webhook_ok:
+        if fetcher is not None:
             fetcher.start()
             state = "متاح" if sv.client.available else "موقوف مؤقتاً"
             console.ok(f"الجلب كل {cfg.fetch_interval_min:g} دقيقة · الـ API {state}")
@@ -222,6 +194,22 @@ class SweetieBot(commands.Bot):
 
         console.done()
 
+    async def _migrate_legacy(self) -> None:
+        """First start after upgrading: the old server keeps its tags, stats and pending reviews."""
+        sv, cfg = self.sweetie, self.cfg
+        if not cfg.admin_channel_id or await sv.repo.state_get("legacy_migrated") is not None:
+            return
+        try:
+            channel = self.get_channel(cfg.admin_channel_id) or await self.fetch_channel(cfg.admin_channel_id)
+            guild_id = channel.guild.id
+        except Exception as exc:
+            console.warn(f"تعذّر الوصول لقناة الإدارة القديمة {cfg.admin_channel_id}: {exc}")
+            return
+        if await sv.repo.migrate_legacy(guild_id, channel.id, cfg.webhook_url, cfg.reviewer_role_ids):
+            await sv.repo.recover_after_crash()
+            sv.guilds.drop(guild_id)
+            console.info(f"تم نقل الإعدادات والتاغات القديمة إلى السيرفر {guild_id}")
+
     async def _topgg_stats_loop(self) -> None:
         try:
             while not self.is_closed():
@@ -241,19 +229,31 @@ class SweetieBot(commands.Bot):
         sv = self.sweetie
         if sv and sv.topgg and sv.topgg.enabled:
             await sv.topgg.post_stats(len(self.guilds))
+        channel = guild.system_channel
+        if sv and channel is not None:
+            try:
+                await channel.send(t(self.cfg.default_language, "welcome", prefix=self.cfg.prefix))
+            except discord.HTTPException:
+                pass  # no permission to talk there: the admin can still run /setup
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         sv = self.sweetie
+        if sv:
+            sv.guilds.drop(guild.id)  # data stays, in case the bot is invited again
         if sv and sv.topgg and sv.topgg.enabled:
             await sv.topgg.post_stats(len(self.guilds))
 
     async def on_command_error(self, ctx, error) -> None:
-        lang = self.sweetie.lang if self.sweetie else "en"
         if isinstance(error, commands.CommandNotFound):
             return
+        lang = self.cfg.default_language
+        if ctx.guild and self.sweetie:
+            lang = (await self.sweetie.guilds.get(ctx.guild.id)).lang
         if isinstance(error, commands.CommandInvokeError):
             log.error("command %s failed", ctx.command, exc_info=error.original)
             await ctx.send(t(lang, "err.unexpected"))
+        elif isinstance(error, commands.NoPrivateMessage):
+            await ctx.send(t(lang, "err.guild_only"))
         elif isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
             await ctx.send(t(lang, "err.no_permission"))
         elif isinstance(error, commands.MissingRequiredArgument):
@@ -269,7 +269,6 @@ class SweetieBot(commands.Bot):
         sv = self.sweetie
         if sv:
             try:
-                await sv.repo.set_mode("readonly", reason="shutdown")
                 if sv.backup:
                     await sv.backup.stop()
             except Exception:

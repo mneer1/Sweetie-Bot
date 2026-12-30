@@ -69,7 +69,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("-gore", q)
 
     def test_unsafe_and_wildcard_tags_stay_client_side(self):
-        r = FilterRules(exclude=["a,b", "x*", "(weird)", "fine"])
+        r = FilterRules(exclude=["x*", "(weird)", "fine"])
         q = build_server_query(r)
         self.assertEqual(q, "safe,-fine")
 

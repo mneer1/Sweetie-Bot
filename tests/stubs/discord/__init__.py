@@ -1,5 +1,5 @@
 """Minimal discord.py stub: just enough surface to import and exercise the bot offline."""
-from . import ui  # noqa: F401
+from . import app_commands, ui  # noqa: F401
 from . import ext  # noqa: F401
 
 
@@ -100,6 +100,15 @@ class Member:
 
 class Role:
     pass
+
+
+class TextChannel:
+    pass
+
+
+class SelectOption:
+    def __init__(self, **kw):
+        pass
 
 
 class Webhook:

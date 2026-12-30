@@ -1,4 +1,4 @@
-"""Commands: /redeem, /premium, /backup, /restore."""
+"""Commands: /redeem, /premium (per server) and the bot owner's !backup, !restore, !sync."""
 from __future__ import annotations
 
 import discord
@@ -6,69 +6,88 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..i18n import t
+from .base import GuildCog
 
 
-class PremiumCommands(commands.Cog):
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot = bot
-
+class PremiumCommands(GuildCog):
     @commands.hybrid_command(name="redeem", description="Redeem a premium license key")
+    @commands.has_permissions(administrator=True)
     @app_commands.describe(key="The license key you received after payment")
     async def redeem(self, ctx: commands.Context, key: str) -> None:
-        sv = self.bot.sweetie
-        lang = sv.lang
-        ok, msg = await sv.premium.redeem(ctx.guild.id, key, ctx.author.id)
-        if ok:
-            await ctx.send(t(lang, "premium.redeemed"))
-        else:
-            await ctx.send(t(lang, "premium.failed", reason=msg))
+        g = await self.guild_ctx(ctx)
+        ok, msg = await self.sv.premium.redeem(ctx.guild.id, key, ctx.author.id)
+        await ctx.send(g.t("premium.redeemed") if ok else g.t("premium.failed", reason=msg), ephemeral=True)
 
     @commands.hybrid_command(name="premium", description="Show premium status for this server")
     async def premium_info(self, ctx: commands.Context) -> None:
-        sv = self.bot.sweetie
-        active = await sv.premium.is_premium(ctx.guild.id)
-        if active:
-            await ctx.send(t(sv.lang, "premium.active"))
+        g = await self.guild_ctx(ctx)
+        if await self.sv.premium.is_premium(ctx.guild.id):
+            await ctx.send(g.t("premium.active"))
         else:
-            link = sv.cfg.dodo_product_id
-            await ctx.send(t(sv.lang, "premium.inactive", product=link))
+            await ctx.send(g.t("premium.inactive", product=self.sv.cfg.dodo_product_id))
 
-    @commands.hybrid_command(name="backup", description="Create a backup and get a temporary link (admin)")
-    @commands.has_guild_permissions(manage_guild=True)
+    # ------------------------------------------------------------ bot owner only
+    # A backup holds EVERY server's data, so no server admin may create or restore one.
+    # Prefix-only (hidden from the / menu), usable in a DM, and the link is only ever sent by DM.
+
+    async def _lang(self, ctx) -> str:
+        return (await self.guild_ctx(ctx)).lang if ctx.guild else self.sv.cfg.default_language
+
+    @commands.command(name="backup", extras={"dm_ok": True})
+    @commands.is_owner()
     async def backup_now(self, ctx: commands.Context) -> None:
-        sv = self.bot.sweetie
+        sv, lang = self.sv, await self._lang(ctx)
         if not sv.backup.enabled:
-            await ctx.send(t(sv.lang, "backup.disabled"))
+            await ctx.send(t(lang, "backup.disabled"))
             return
-        await ctx.defer(ephemeral=True)
         result = await sv.backup.dump_and_upload(reason="manual")
         if not result:
-            await ctx.send(t(sv.lang, "backup.failed"), ephemeral=True)
+            await ctx.send(t(lang, "backup.failed"))
             return
         fname, url = result
-        minutes = sv.cfg.r2_presign_expiry // 60
-        await ctx.send(
-            t(sv.lang, "backup.link", file=fname, url=url, minutes=minutes),
-            ephemeral=True,
-        )
-
-    @commands.hybrid_command(name="restore", description="Restore from a backup URL (admin)")
-    @commands.has_guild_permissions(manage_guild=True)
-    @app_commands.describe(url="Presigned R2 URL of the backup file")
-    async def restore(self, ctx: commands.Context, url: str) -> None:
-        sv = self.bot.sweetie
-        if not sv.backup.enabled:
-            await ctx.send(t(sv.lang, "backup.disabled"))
-            return
-        await ctx.defer(ephemeral=True)
         try:
-            data = await sv.backup.download(url)
+            await ctx.author.send(t(lang, "backup.link", file=fname, url=url,
+                                    minutes=sv.cfg.r2_presign_expiry // 60))
+        except discord.HTTPException:
+            await ctx.send(t(lang, "backup.dm_closed"))
+            return
+        if ctx.guild:
+            await ctx.send(t(lang, "backup.sent_dm"))
+
+    @commands.command(name="restore", extras={"dm_ok": True})
+    @commands.is_owner()
+    async def restore(self, ctx: commands.Context, url: str) -> None:
+        sv, lang = self.sv, await self._lang(ctx)
+        if ctx.guild:  # the link gives access to the whole database: never keep it in a channel
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
+            await ctx.send(t(lang, "restore.dm_only"))
+            return
+        if not sv.backup.enabled:
+            await ctx.send(t(lang, "backup.disabled"))
+            return
+        try:
+            data = await sv.backup.download(url.strip("<>"))
             report = await sv.backup.restore_from_bytes(data, wipe=True)
         except Exception as exc:
-            await ctx.send(t(sv.lang, "restore.failed", error=str(exc)[:200]), ephemeral=True)
+            await ctx.send(t(lang, "restore.failed", error=str(exc)[:200]))
             return
+        sv.guilds.clear()  # reload every server from the restored data
         counts = ", ".join(f"{k}:{v}" for k, v in report.get("counts", {}).items())
-        await ctx.send(t(sv.lang, "restore.ok", counts=counts), ephemeral=True)
+        await ctx.send(t(lang, "restore.ok", counts=counts))
+
+    @commands.command(name="sync")
+    @commands.is_owner()
+    async def sync(self, ctx: commands.Context) -> None:
+        lang = await self._lang(ctx)
+        try:
+            synced = await self.bot.sync_slash(force=True)
+        except Exception as exc:
+            await ctx.send(t(lang, "admin.sync.failed", error=exc))
+            return
+        await ctx.send(t(lang, "admin.sync.done", count=synced))
 
 
 async def setup(bot: commands.Bot) -> None:

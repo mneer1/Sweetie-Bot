@@ -224,8 +224,8 @@ class Config:
         out: list[tuple[str, str]] = []
         if not self.token:
             out.append(("fatal", "DISCORD_BOT_TOKEN غير موجود"))
-        if not self.webhook_url:
-            out.append(("warn", "WEBHOOK_URL غير موجود: لن ينشر البوت الصور المقبولة"))
+        if self.contact == "unknown":
+            out.append(("warn", "BOT_CONTACT غير مضبوط: أضفه لتقليل احتمال حظر Derpibooru للبوت"))
         if not self.dodo_api_key:
             out.append(("warn", "DODO_API_KEY غير مضبوط: ميزة الاشتراك معطّلة"))
         if not (self.r2_access_key_id and self.r2_secret_access_key):

@@ -1,5 +1,84 @@
 # Changelog
 
+## v3.0.1 - tag/rating separation audit
+
+Follow-up to the v3.0.0 multi-server release, after an audit of the actual source
+(not just the README) requested against the following three concerns:
+an ordinary user-managed tag string, the rating metadata returned by the external
+API, and the fixed content-eligibility policy.
+
+### Audit findings
+- The separation already existed in v3.0.0: `policy.py` (publish-time gate) carries
+  the explicit docstring "Tag storage, parsing and management do not depend on this
+  module," and only the literal word `safe` was special-cased in the tag parser.
+  `suggestive`/`questionable`/`explicit`/other rating words were never rejected,
+  never stripped from command output, and the `tags` table schema never had a
+  rating column to begin with (ratings are policy, not per-server config), so there
+  was nothing to "remove from the schema."
+- `add_tag`, `remove_tag`, `block_tag`, `block_bulk`, `show_tags`, `clear`, `ping`,
+  `stats`, `legendary` had no dependency on the rating gate beyond `legendary`
+  correctly reusing the same `FilterRules.check()` as the review queue, because it
+  also publishes directly.
+
+### Changed
+- `clean_tag()` no longer special-cases the word `safe`: it is now an ordinary tag
+  string like any other word, exactly like `suggestive`/`questionable`/`explicit`
+  already were. `/add_tag safe` or `/block_tag safe` are now accepted and stored
+  like any other tag instead of being rejected with an error message.
+- This is purely a tag-parser change. `FilterRules` already stripped `safe` back out
+  of any include/exclude list at rule-compile time ("safe is controlled via
+  allowed_ratings") - that line is untouched, so storing `safe` as an ordinary tag
+  still has zero effect on what is fetched, queued for review, or published.
+  `settings.allowed_ratings_tuple` and `policy.UNDELIVERABLE_RATINGS` - the two
+  places that actually decide eligibility - are unchanged: every server still only
+  ever sees and publishes `safe`-rated images.
+- Removed the now-unused `tag.err.safe` translation key from `en.json`/`ar.json`.
+- `docs/FILTERING.md` section 2 rewritten to describe the three layers explicitly
+  (ordinary tag storage / rating metadata / fixed eligibility policy) instead of
+  describing the old parser-level rejection.
+
+### Added
+- `tests/test_rating_tag_separation.py` (11 tests): the parser treats every rating
+  word alike including `safe`; storing any rating word as an ordinary tag never
+  changes `allowed_ratings` or `policy.undeliverable()`; one server storing `safe`
+  does not affect another server; the fetch→review pipeline and `/legendary` still
+  only ever surface `safe`-rated images after the parser change; `ping`/`stats`/
+  `clear`/`remove_tag` are unaffected.
+- Updated `test_app_cogs.py::test_tag_commands` to assert the new (accepted, inert)
+  behavior for `/block_tag safe` instead of the old rejection message.
+
+### Verified unchanged (regression-tested)
+- Multi-server isolation (`test_multiguild.py`).
+- Publish-time re-check in `review.py` / `policy.py`.
+- All v3.0.0 behavior: independent channels/tags/words/uploaders/settings/reviewer
+  roles/stats/queue per server, bot-owner-only `!backup`/`!restore`/`!sync`, and the
+  fixed `safe`-only eligibility policy.
+
+**Test results:** 83/83 passing (the original 71 + 12 new), run against the stub
+`discord.py`/`aiohttp` test doubles already in `tests/stubs/` (still not run against
+live Discord or MySQL/TiDB - test on two real servers before merging to `main`, same
+as noted for v3.0.0).
+
+### Project-wide search for other hardcoded Safe-only restrictions
+Grepped every `.py`/`.md`/`.json` file in the project for `safe`. Outside the fixed
+policy layer itself (`filters.py`, `settings.py`, `policy.py`, `derpibooru.py`,
+`config.py`, `app.py`, `pipeline.py` - left unchanged on purpose) and test fixtures,
+nothing else special-cased the word. `README.md` still states the rating policy is
+locked and can't be changed with `/set` - that's the policy layer, accurately
+described, not a tag-command restriction, so it was left as-is.
+
+Added `test_add_block_remove_are_consistent_across_all_four_rating_words`: runs the
+real `add_tag`/`remove_tag`/`block_tag` commands (not just `clean_tag`) for `safe`,
+`suggestive`, `questionable` and `explicit` in turn and asserts identical messages
+and storage for all four, then confirms the server's `allowed_ratings_tuple` is
+still locked to `("safe",)` afterward.
+
+## v3.0.0 - multi-server
+- Every server has its own channels, tags, words, uploaders, settings, language, reviewer roles, stats and review queue (`/setup`).
+- Old single-server data is copied once to the server that owns `ADMIN_CHANNEL_ID`; the old tables are not touched.
+- Security: backup/restore/sync are bot-owner only; `/redeem` needs Administrator; the `safe` rating can no longer be changed per server; limited `*` wildcards per tag.
+- One shared API request serves all servers that are at the same position.
+
 ## v2.2.0 - 2026-12-28  (Phase 1)
 
 ### Added

@@ -28,6 +28,19 @@ def _wild_regex(pattern: str) -> re.Pattern:
     return re.compile(re.escape(pattern).replace(r"\*", ".*").replace(r"\?", "."))
 
 
+def normalize_tags(names) -> list[str]:
+    """'Twilight_Sparkle, rarity' -> ['twilight sparkle', 'rarity'] (Derpibooru tags use spaces)."""
+    out = []
+    for raw in names:
+        for part in str(raw or "").split(","):
+            tag = " ".join(part.split()).lower()
+            if ":" not in tag:
+                tag = " ".join(tag.replace("_", " ").split())
+            if tag:
+                out.append(tag)
+    return out
+
+
 class TagMatcher:
     """Exact names go in a frozenset (O(1)); wildcard names (e.g. 'gore*') become regexes."""
 
@@ -59,8 +72,8 @@ class FilterRules:
     def __init__(self, include=(), exclude=(), words=(), uploaders=(), *,
                  include_mode: str = "any", min_tags: int = 0, min_score: int = 0,
                  allowed_ratings=("safe",)) -> None:
-        include = [t for t in include if t != "safe"]  # safe is controlled via allowed_ratings
-        exclude = [t for t in exclude if t != "safe"]
+        include = [t for t in normalize_tags(include) if t != "safe"]  # safe is controlled via allowed_ratings
+        exclude = [t for t in normalize_tags(exclude) if t != "safe"]
         self.include = TagMatcher(include)
         self.exclude = TagMatcher(exclude)
         self.include_mode = include_mode if include_mode in {"any", "all"} else "any"

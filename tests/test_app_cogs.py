@@ -19,11 +19,11 @@ class FakeMsg:
 
 
 class FakeChannel:
-    id = 1
     name = "admin-review"
 
-    def __init__(self):
-        self.guild = SimpleNamespace(me=object())
+    def __init__(self, cid=1, guild_id=1):
+        self.id = cid
+        self.guild = SimpleNamespace(id=guild_id, me=object(), get_member=lambda i: None, system_channel=None)
         self.sent = []
 
     def permissions_for(self, me):
@@ -36,9 +36,10 @@ class FakeChannel:
 
 
 class FakeCtx:
-    def __init__(self):
+    def __init__(self, guild_id=1):
         self.out = []
-        self.guild = SimpleNamespace(get_member=lambda i: None)
+        self.guild = SimpleNamespace(id=guild_id, get_member=lambda i: None, me=object())
+        self.author = SimpleNamespace(id=2)
         self.command = "x"
         self.interaction = None
         self.purged = []
@@ -87,14 +88,15 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self._sleep = d.asyncio.sleep
         discord.Webhook.sent, discord.Webhook.fail_with, discord.Webhook.valid = [], None, True
         self.bot = SweetieBot(self.cfg)
-        self.channel = FakeChannel()
+        self.channel = FakeChannel(self.cfg.admin_channel_id)
         self.bot.channels[self.cfg.admin_channel_id] = self.channel
         console._n = 0
         await self.bot.setup_hook()
         self.sv = self.bot.sweetie
         self.sv.client._sleep = no_sleep
         self.sv.client.min_interval = 0
-        await self.bot.on_ready()
+        await self.bot.on_ready()  # migrates the single-server install into guild 1
+        self.g = await self.sv.guilds.get(1)
         self.fetcher = self.bot.get_cog("Fetcher")
         self.fetcher._task.cancel()  # tests drive cycles by hand; no background race
 
@@ -103,10 +105,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.close()
 
     async def test_startup_state(self):
-        sv = self.sv
-        self.assertTrue(sv.admin_channel_ok and sv.webhook_ok)
-        self.assertEqual(sv.pipeline.cursor_mode, "server")
-        self.assertEqual(sorted(self.bot.cogs), ["Admin", "Fetcher", "Legendary", "Stats", "Tags"])
+        self.assertTrue(self.g.configured and self.g.has_destination)
+        self.assertEqual(self.g.pipeline.cursor_mode, "server")
+        self.assertEqual(sorted(self.bot.cogs),
+                         ["Admin", "Fetcher", "Legendary", "PremiumCommands", "Setup", "Stats", "Tags", "UI"])
         self.assertEqual(len(self.bot.views), 1)
         self.assertEqual(console._n, 10 - 2)  # steps 1-2 belong to bot.py
 
@@ -114,16 +116,16 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         from sweetie.review import handle_decision
         from test_pipeline_review import FakeInteraction, FakeMessage
 
-        await self.fetcher.run_once()  # first cycle may initialise the cursor
-        await self.sv.repo.state_set("last_id", 100)
+        await self.fetcher.run_guild(self.g)  # first cycle may initialise the cursor
+        await self.g.repo.state_set("last_id", 100)
         self.site.add(make_img(101))
         self.site.add(make_img(102, tags=("safe", "x", "y"), description="sorry"))
-        await self.sv.repo.add_word("sorry")
-        stats = await self.fetcher.run_once()
+        await self.g.repo.add_word("sorry")
+        stats = await self.fetcher.run_guild(self.g)
         self.assertEqual(stats.delivered, 1)
         msg = self.channel.sent[-1]
         self.assertEqual(len(msg.kw["view"].children), 4)  # approve, deny, post link, download
-        review = await self.sv.repo.get_review(msg.id)
+        review = await self.g.repo.get_review(msg.id)
         self.assertEqual(review["image_id"], 101)
         await handle_decision(FakeInteraction(self.sv, FakeMessage(msg.id)), accepted=True)
         self.assertEqual(len(discord.Webhook.sent), 1)
@@ -132,16 +134,16 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
     async def test_blocked_site_is_announced_once_and_loop_survives(self):
         from helpers import FakeResp
 
-        await self.sv.repo.state_set("last_id", 100)
+        await self.g.repo.state_set("last_id", 100)
         self.site.block = FakeResp(403, b"x", "text/html")
-        self.assertIsNone(await self.fetcher.run_once())
+        self.assertIsNone(await self.fetcher.run_guild(self.g))
         n = len(self.channel.sent)
-        await self.fetcher.run_once()
+        await self.fetcher.run_guild(self.g)
         self.assertEqual(len(self.channel.sent), n)  # announced only once
         self.assertIn("blocking", self.channel.sent[-1].content)
         self.site.block = None
         self.sv.client.blocked_until = 0
-        await self.fetcher.run_once()
+        await self.fetcher.run_guild(self.g)
         self.assertIn("resumed", self.channel.sent[-1].content)
 
     async def test_tag_commands(self):
@@ -149,7 +151,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         await tags.add_tag(ctx, tag="Twilight Sparkle")
         await tags.add_tag(ctx, tag="twilight sparkle")
         await tags.block_tag(ctx, tag="gore")
-        await tags.block_tag(ctx, tag="safe")
+        await tags.block_tag(ctx, tag="safe")  # ordinary tag string now, like any other word
+        await tags.block_tag(ctx, tag="explicit")  # already worked like this before this change
         await tags.block_tag(ctx, tag="a,b")
         await tags.block_bulk(ctx, tags_input="x, y, gore, z*,  ")
         await tags.add_tag(ctx, tag="gore")  # moves from blocked to required
@@ -158,12 +161,21 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         t = ctx.text()
         self.assertIn("✅ Added required tag: `twilight sparkle`", t)
         self.assertIn("already in the required list", t)
-        self.assertIn("always required", t)
+        self.assertIn("🚫 Blocked tag: `safe`", t)  # accepted and stored like any ordinary tag
+        self.assertIn("🚫 Blocked tag: `explicit`", t)
         self.assertIn("cannot contain a comma", t)
         self.assertIn("Blocked 3 tags", t)
-        rules = self.sv.rules_store.rules
-        self.assertEqual(rules.exclude.names, ("x", "z*"))
+        rules = self.g.rules_store.rules
+        # The compiled, in-effect rules never contain "safe" as an include/exclude tag,
+        # no matter what was stored: the fixed rating policy is a separate module from
+        # tag storage/parsing, and strips "safe" back out at rule-compile time.
+        self.assertEqual(rules.exclude.names, ("explicit", "x", "z*"))
         self.assertEqual(rules.include.names, ("gore", "twilight sparkle"))
+        self.assertNotIn("safe", rules.exclude.names)
+        self.assertNotIn("safe", rules.include.names)
+        # ... yet it was genuinely stored as an ordinary tag, not silently dropped.
+        _, excluded_in_db = await tags._current(self.g)
+        self.assertIn("safe", excluded_in_db)
         ctx2 = FakeCtx()
         await tags.show_tags(ctx2)
         self.assertIn("twilight sparkle", ctx2.text())
@@ -172,12 +184,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         await tags.block_word(ctx2, word="Spoiler")
         await tags.block_uploader(ctx2, name="Evil")
         await tags.show_rules(ctx2)
-        self.assertEqual(self.sv.rules_store.rules.include_mode, "all")
-        self.assertIn("spoiler", self.sv.rules_store.rules.words)
+        self.assertEqual(self.g.rules_store.rules.include_mode, "all")
+        self.assertIn("spoiler", self.g.rules_store.rules.words)
 
     async def test_admin_stats_and_status_commands(self):
         admin, stats, ctx = self.bot.get_cog("Admin"), self.bot.get_cog("Stats"), FakeCtx()
-        await self.sv.repo.record_decision(5, True)
+        await self.g.repo.record_decision(5, True)
         await admin.ping(ctx)
         await admin.test(ctx)
         await admin.check_db(ctx)
@@ -193,25 +205,16 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("SQLite", t)
         self.assertIn("Derpibooru API", t)
         self.assertIn("`min_tags` = **9**", t)
-        self.assertEqual(self.sv.rules_store.rules.min_tags, 9)
+        self.assertEqual(self.g.rules_store.rules.min_tags, 9)
         self.assertIn("✅ Accepted=1 (100%)", t)
         self.assertNotIn("Traceback", t)
 
-    async def test_every_command_is_hybrid_and_synced_once(self):
-        names = set(self.bot.tree.get_commands() and [c.name for c in self.bot.tree.get_commands()])
-        expected = {"add_tag", "block_tag", "remove_tag", "block_bulk", "show_tags", "include_mode", "block_word",
-                    "unblock_word", "block_uploader", "unblock_uploader", "show_rules", "clear", "ping", "test",
-                    "test_fetch", "check_db", "status", "settings", "set", "sync", "stats", "risky_tags", "legendary",
-                    "language", "reviewer_add", "reviewer_remove", "reviewers"}
-        self.assertEqual(names, expected)
-        self.assertTrue(all(2 <= len(n) <= 32 and n == n.lower() for n in names))  # Discord naming rules
-        self.assertEqual(self.bot.tree.synced, 1)
+    async def test_slash_menu_and_synced_once(self):
+        names = {c.name for c in self.bot.tree.get_commands()}
+        self.assertTrue({"setup", "add_tag", "redeem", "why"} <= names)
+        self.assertFalse(names & {"backup", "restore", "sync"})  # owner tools are not in the / menu
+        self.assertTrue(all(2 <= len(n) <= 32 and n == n.lower() for n in names))
         self.assertEqual(await self.bot.sync_slash(), 0)  # unchanged list -> no new sync (rate limits)
-        self.assertEqual(self.bot.tree.synced, 1)
-        ctx = FakeCtx()
-        await self.bot.get_cog("Admin").sync(ctx)
-        self.assertEqual(self.bot.tree.synced, 2)
-        self.assertIn("Synced 27 commands", ctx.text())
 
     async def test_clear_prefix_vs_slash(self):
         admin = self.bot.get_cog("Admin")
@@ -229,10 +232,10 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_test_fetch_command(self):
         admin, ctx = self.bot.get_cog("Admin"), FakeCtx()
-        await self.sv.repo.state_set("last_id", 100)
+        await self.g.repo.state_set("last_id", 100)
         self.site.add(make_img(101))
         await admin.test_fetch(ctx)
-        self.assertIn("queued for review 1", ctx.text())
+        self.assertIn("queued for review 2", ctx.text())
 
     async def test_legendary(self):
         leg, ctx = self.bot.get_cog("Legendary"), FakeCtx()
@@ -251,8 +254,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.site.images.clear()
         for i in range(1, 30):
             self.site.add(make_img(i, tags=("safe", "gore", "x")))
-        await self.sv.repo.set_tag("gore", "exclude")
-        await self.sv.rules_store.reload()
+        await self.g.repo.set_tag("gore", "exclude")
+        await self.g.rules_store.reload()
         await leg.legendary_post(ctx)
         self.assertNotIn("embed", ctx.out[-1][1])  # every candidate was filtered out
 

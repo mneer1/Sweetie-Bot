@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -83,6 +84,7 @@ class Database:
         marks = ", ".join("?" for _ in cols)
         if self.mysql:
             return f"INSERT INTO {table} ({names}) VALUES ({marks}) ON DUPLICATE KEY UPDATE {update_expr}"
+        update_expr = re.sub(r"VALUES\((\w+)\)", r"excluded.\1", update_expr)
         return f"INSERT INTO {table} ({names}) VALUES ({marks}) ON CONFLICT({key}) DO UPDATE SET {update_expr}"
 
     def insert_ignore(self, table: str, cols: list[str]) -> str:
@@ -90,6 +92,10 @@ class Database:
         marks = ", ".join("?" for _ in cols)
         verb = "INSERT IGNORE" if self.mysql else "INSERT OR IGNORE"
         return f"{verb} INTO {table} ({names}) VALUES ({marks})"
+
+    def insert_ignore_select(self, table: str, cols: list[str], select_sql: str) -> str:
+        verb = "INSERT IGNORE" if self.mysql else "INSERT OR IGNORE"
+        return f"{verb} INTO {table} ({', '.join(cols)}) {select_sql}"
 
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
         return await self._run(sql, params, "exec")
@@ -190,5 +196,31 @@ class Database:
                 f"){tail}"
             ),
         ]
+        tables += _guild_tables(tail)
         for sql in tables:
             await self.execute(sql)
+
+
+def _guild_tables(tail: str) -> list[str]:
+    """Multi-server tables: every row belongs to exactly one server (guild_id is part of the key).
+    The old single-server tables stay untouched; their data is copied once (Repo.migrate_legacy)."""
+    gid = "guild_id BIGINT NOT NULL"
+    counters = "total INT DEFAULT 0, accepted INT DEFAULT 0, rejected INT DEFAULT 0"
+    specs = {
+        "guilds": "guild_id BIGINT NOT NULL PRIMARY KEY, admin_channel_id BIGINT NULL, "
+                  "publish_channel_id BIGINT NULL, webhook_url TEXT NULL",
+        "g_state": f"{gid}, skey VARCHAR(64) NOT NULL, sval TEXT, PRIMARY KEY (guild_id, skey)",
+        "g_tags": f"{gid}, tag_name VARCHAR(255) NOT NULL, tag_type VARCHAR(16) NOT NULL, PRIMARY KEY (guild_id, tag_name)",
+        "g_words": f"{gid}, word VARCHAR(255) NOT NULL, PRIMARY KEY (guild_id, word)",
+        "g_uploaders": f"{gid}, name VARCHAR(255) NOT NULL, PRIMARY KEY (guild_id, name)",
+        "g_stats": f"guild_id BIGINT NOT NULL PRIMARY KEY, {counters}",
+        "g_stats_user": f"{gid}, user_id BIGINT NOT NULL, {counters}, PRIMARY KEY (guild_id, user_id)",
+        "g_nb_tags": f"{gid}, tag_name VARCHAR(255) NOT NULL, accepted INT NOT NULL DEFAULT 0, "
+                     "rejected INT NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, tag_name)",
+        "g_hashes": f"{gid}, hash_hex VARCHAR(16) NOT NULL, image_id BIGINT, ts BIGINT, PRIMARY KEY (guild_id, hash_hex)",
+        "g_reviews": f"{gid}, image_id BIGINT NOT NULL, message_id BIGINT NULL UNIQUE, status VARCHAR(16) NOT NULL, "
+                     "uploader VARCHAR(255), description TEXT, image_url TEXT, post_url VARCHAR(255), "
+                     "download_url TEXT, thumb_url TEXT, tags TEXT, score INT DEFAULT 0, risk DOUBLE DEFAULT 0, "
+                     "created_at BIGINT NOT NULL, PRIMARY KEY (guild_id, image_id)",
+    }
+    return [f"CREATE TABLE IF NOT EXISTS {name} ({cols}){tail}" for name, cols in specs.items()]

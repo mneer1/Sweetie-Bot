@@ -32,3 +32,5 @@ class ClientSession:
 
     async def close(self):
         self.closed = True
+
+from . import web  # noqa: E402,F401

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from .config import RATING_ORDER
-
 # key -> (kind, lo / choices, hi). Help texts live in the locale catalogs: setting.help.<key>
 SPEC: dict[str, tuple] = {
     "language": ("choice", ("en", "ar"), None),
@@ -12,7 +10,6 @@ SPEC: dict[str, tuple] = {
     "min_score": ("int", -1000, 1_000_000),
     "delay_minutes": ("int", 0, 1440),
     "include_mode": ("choice", ("any", "all"), None),
-    "allowed_ratings": ("csv", RATING_ORDER, None),
     "nb_auto_reject": ("bool", None, None),
     "nb_threshold": ("float", 0.5, 0.9999),
 }
@@ -54,11 +51,6 @@ def parse_value(key: str, raw: str) -> Any:
         if raw in {"0", "false", "off", "no", "لا", "ايقاف", "إيقاف"}:
             return False
         raise SettingError("setting.err.bool")
-    if kind == "csv":
-        picked = {v.strip() for v in raw.split(",") if v.strip()}
-        if not picked or not picked <= set(lo):
-            raise SettingError("setting.err.choice", options=", ".join(lo))
-        return ",".join(sorted(picked))
     if kind == "choice":
         if raw not in lo:
             raise SettingError("setting.err.choice", options=", ".join(lo))
@@ -75,7 +67,6 @@ class RuntimeSettings:
             "min_score": cfg.min_score,
             "delay_minutes": cfg.delay_minutes,
             "include_mode": cfg.include_mode,
-            "allowed_ratings": ",".join(cfg.allowed_ratings),
             "nb_auto_reject": cfg.nb_auto_reject,
             "nb_threshold": cfg.nb_threshold,
         }
@@ -98,8 +89,7 @@ class RuntimeSettings:
 
     @property
     def allowed_ratings_tuple(self) -> tuple:
-        raw = self.values.get("allowed_ratings", "safe")
-        return tuple(x for x in raw.split(",") if x)
+        return ("safe",)  # locked: no server can change it
 
     def __getattr__(self, name: str) -> Any:
         values = self.__dict__.get("values", {})

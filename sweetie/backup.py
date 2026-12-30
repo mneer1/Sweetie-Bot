@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import logging
@@ -16,7 +17,9 @@ from datetime import datetime, timezone
 log = logging.getLogger("sweetie.backup")
 
 TABLES = ("tags", "stats", "stats_user", "state", "blocked_words",
-          "blocked_uploaders", "nb_tags", "hashes", "reviews", "licenses")
+          "blocked_uploaders", "nb_tags", "hashes", "reviews", "licenses",
+          "guilds", "g_state", "g_tags", "g_words", "g_uploaders", "g_stats", "g_stats_user",
+          "g_nb_tags", "g_hashes", "g_reviews")
 
 COLUMNS = {
     "tags": ["tag_name", "tag_type"],
@@ -34,6 +37,17 @@ COLUMNS = {
                  "redeemed_at", "source"],
 }
 
+COLUMNS["guilds"] = ["guild_id", "admin_channel_id", "publish_channel_id", "webhook_url"]
+COLUMNS["g_state"] = ["guild_id"] + COLUMNS["state"]
+COLUMNS["g_tags"] = ["guild_id"] + COLUMNS["tags"]
+COLUMNS["g_words"] = ["guild_id"] + COLUMNS["blocked_words"]
+COLUMNS["g_uploaders"] = ["guild_id"] + COLUMNS["blocked_uploaders"]
+COLUMNS["g_stats"] = ["guild_id", "total", "accepted", "rejected"]
+COLUMNS["g_stats_user"] = ["guild_id"] + COLUMNS["stats_user"]
+COLUMNS["g_nb_tags"] = ["guild_id"] + COLUMNS["nb_tags"]
+COLUMNS["g_hashes"] = ["guild_id"] + COLUMNS["hashes"]
+COLUMNS["g_reviews"] = ["guild_id"] + COLUMNS["reviews"]
+
 
 class Backup:
     def __init__(self, *, db, cfg, notice_channel=None) -> None:
@@ -46,6 +60,8 @@ class Backup:
 
     @property
     def enabled(self) -> bool:
+        if getattr(self, "_disabled", False) or importlib.util.find_spec("boto3") is None:
+            return False
         return bool(
             self.cfg.r2_access_key_id
             and self.cfg.r2_secret_access_key
@@ -105,25 +121,30 @@ class Backup:
                 )
                 log.info("backup uploaded: %s (%d bytes)", fname, len(data))
                 return fname, url
-            except Exception:
-                log.exception("backup failed (%s)", reason)
+            except Exception as exc:
+                if any(k in str(exc) for k in ("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch",
+                                               "Unauthorized", "NoSuchBucket", "Invalid endpoint")):
+                    self._disabled = True
+                    log.warning("R2 backup disabled until restart: %s", exc)
+                else:
+                    log.warning("backup failed (%s): %s", reason, exc)
                 return None
 
     async def restore_from_bytes(self, data: bytes, *, wipe: bool = True) -> dict:
         payload = json.loads(gzip.decompress(data).decode("utf-8"))
         tables = payload.get("tables") or {}
         counts: dict[str, int] = {}
-        if wipe:
-            for tbl in TABLES:
-                await self.db.execute(f"DELETE FROM {tbl}")
+        statements = []
         for tbl in TABLES:
-            rows = tables.get(tbl) or []
-            cols = COLUMNS[tbl]
-            marks = ", ".join("?" for _ in cols)
-            sql = self.db.q(f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({marks})")
-            for row in rows:
-                await self.db.execute(sql, tuple(row.get(c) for c in cols))
+            if tbl not in tables:  # an older backup must not wipe tables it does not know about
+                continue
+            rows, cols = tables[tbl] or [], COLUMNS[tbl]
+            if wipe:
+                statements.append((f"DELETE FROM {tbl}", ()))
+            sql = f"INSERT INTO {tbl} ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})"
+            statements += [(sql, tuple(row.get(c) for c in cols)) for row in rows]
             counts[tbl] = len(rows)
+        await self.db.transaction(statements)  # all or nothing
         return {"ts": payload.get("ts"), "counts": counts}
 
     async def download(self, url: str) -> bytes:

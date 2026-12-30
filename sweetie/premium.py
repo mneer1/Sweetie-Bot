@@ -4,7 +4,9 @@ Secrets never live in this file. Only the product ID (public) is a default.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import importlib.util
 import logging
 import time
 from typing import Any
@@ -24,7 +26,7 @@ class Premium:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.cfg.dodo_api_key)
+        return bool(self.cfg.dodo_api_key) and importlib.util.find_spec("dodopayments") is not None
 
     def _get_client(self):
         if self._client is None:
@@ -41,7 +43,7 @@ class Premium:
             return False, "dodo_not_configured"
         try:
             client = self._get_client()
-            resp = client.licenses.validate(license_key=raw_key.strip())
+            resp = await asyncio.to_thread(client.licenses.validate, license_key=raw_key.strip())
             # SDK يعيد كائنًا فيه valid: bool
             valid = bool(getattr(resp, "valid", False))
             if valid:

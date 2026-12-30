@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import _setup  # noqa: F401
 import discord
-from helpers import FakeResp, SiteSession, make_cfg, make_img, no_sleep
+from helpers import FakeGuildServices, FakeResp, SiteSession, make_cfg, make_img, no_sleep
 from sweetie.bayes import NaiveBayes
 from sweetie.database import Database
 from sweetie.derpibooru import DerpiClient
@@ -19,8 +19,7 @@ async def build(images, mode="server", **cfg_over):
     cfg = make_cfg(**cfg_over)
     db = Database(cfg)
     await db.connect()
-    repo = Repo(db)
-    await repo.ensure_rows()
+    repo = Repo(db).for_guild(1)
     settings = RuntimeSettings(cfg, repo)
     rules_store = RulesStore(repo, settings)
     await rules_store.reload()
@@ -29,7 +28,7 @@ async def build(images, mode="server", **cfg_over):
     nb, hashes = NaiveBayes(), HashIndex()
     pipe = Pipeline(cfg=cfg, repo=repo, client=client, rules_store=rules_store, settings=settings, nb=nb, hashes=hashes)
     pipe.cursor_mode = mode
-    return SimpleNamespace(cfg=cfg, db=db, repo=repo, settings=settings, rules_store=rules_store, site=site,
+    return FakeGuildServices(cfg=cfg, db=db, repo=repo, settings=settings, rules_store=rules_store, site=site,
                            client=client, nb=nb, hashes=hashes, pipe=pipe, session=site, lang="en",
                            reviewer_roles=set())
 
@@ -48,7 +47,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         s = await build([make_img(100)])
         h = Collector()
         st = await s.pipe.run_cycle(h)
-        self.assertEqual((st.initialized, h.got), (100, []))  # old images are never flooded into the queue
+        self.assertEqual(h.got, [100])  # first run of a server: the newest existing matches
 
         await s.repo.set_tag("gore", "exclude")
         s.settings.values["delay_minutes"] = 15
@@ -58,14 +57,14 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         s.site.add(make_img(104))
         s.site.add(make_img(105, age=1))  # too young
         st = await s.pipe.run_cycle(h)
-        self.assertEqual(h.got, [102, 104])
+        self.assertEqual(h.got[1:], [102, 104])
         self.assertEqual(st.waiting, 1)
         self.assertEqual(dict(st.filtered), {"blocked_tag": 1, "rating": 1})
         self.assertEqual(await s.repo.state_get("last_id"), "104")
 
         s.site.images[105]["created_at"] = make_img(105, age=60)["created_at"]  # time passes
         await s.pipe.run_cycle(h)
-        self.assertEqual(h.got, [102, 104, 105])
+        self.assertEqual(h.got[1:], [102, 104, 105])
 
     async def test_long_blocklist_never_breaks_the_url(self):
         s = await build([make_img(1)])
@@ -151,6 +150,8 @@ class FakeMember:
 
 
 class FakeInteraction:
+    guild_id = 1
+
     def __init__(self, sv, message, user=None):
         self.client = SimpleNamespace(sweetie=sv)
         self.user = user or FakeMember(admin=True)

@@ -1,6 +1,7 @@
 import json
 import tempfile
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import _setup  # noqa: F401
 from sweetie.config import Config
@@ -109,3 +110,21 @@ class SiteSession:
         if iid in self.images:
             return _Ctx(FakeResp(body={"image": self.images[iid]}))
         return _Ctx(FakeResp(404, b"{}"))
+
+
+class FakeGuildServices:
+    """One server's state for tests that drive the pipeline and buttons directly."""
+
+    guild_id = 1
+    publish_channel_id = None
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+        async def get(guild_id):
+            return self
+
+        self.guilds = SimpleNamespace(get=get)
+
+    webhook_url = "https://discord.com/api/webhooks/1/abc"
+    has_destination = True

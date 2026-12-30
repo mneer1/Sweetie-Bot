@@ -15,6 +15,7 @@ from .derpibooru import ApiBlocked, ApiError, image_tags, pick_image_url, post_u
 from .i18n import t
 from .imagehash import dhash_bytes
 from .permissions import can_review
+from .policy import undeliverable
 
 log = logging.getLogger("sweetie.review")
 APPROVE_ID = "sweetie:approve"
@@ -92,9 +93,13 @@ class Outcome:
     detail: str = ""
 
 
-async def publish(sv, review: dict) -> Outcome:
-    """Re-check the post on the site (tags may have changed since it was queued), then publish."""
-    lang = sv.lang
+async def publish(bot, g, review: dict) -> Outcome:
+    """Re-check the post on the site (tags may have changed since it was queued), then publish to
+    the publish channel of the server `g`."""
+    sv, lang = bot.sweetie, g.lang
+    hit = undeliverable(json.loads(review.get("tags") or "[]"))
+    if hit:
+        return Outcome("changed", hit)
     if sv.client.available:
         try:
             fresh = await sv.client.image(int(review["image_id"]))
@@ -103,13 +108,17 @@ async def publish(sv, review: dict) -> Outcome:
         else:
             if fresh is None:
                 return Outcome("gone", t(lang, "review.outcome.gone"))
-            verdict = sv.rules_store.rules.check(fresh)
+            hit = undeliverable(image_tags(fresh))
+            if hit:
+                return Outcome("changed", hit)
+            verdict = g.rules_store.rules.check(fresh)
             if not verdict.ok:
                 return Outcome("changed", t(lang, "review.outcome.changed",
                                             reason=t(lang, f"reason.{verdict.reason}"), detail=verdict.detail or "-"))
 
+    if not g.has_destination:
+        return Outcome("error", t(lang, "publish.no_destination"))
     try:
-        webhook = discord.Webhook.from_url(sv.cfg.webhook_url, session=sv.session)
         embed = discord.Embed(
             title=clip(t(lang, "publish.title", uploader=review["uploader"]), 250),
             url=review["post_url"],
@@ -121,7 +130,13 @@ async def publish(sv, review: dict) -> Outcome:
         if review.get("download_url"):
             links.append(f"[{t(lang, 'publish.link_download')}]({review['download_url']})")
         embed.add_field(name="🔗", value=" · ".join(links), inline=False)
-        await webhook.send(embed=embed)
+        if g.publish_channel_id:
+            channel = bot.get_channel(g.publish_channel_id) or await bot.fetch_channel(g.publish_channel_id)
+            if channel.guild.id != g.guild_id:
+                return Outcome("error", t(lang, "publish.no_destination"))
+            await channel.send(embed=embed)
+        else:
+            await discord.Webhook.from_url(g.webhook_url, session=sv.session).send(embed=embed)
     except (discord.HTTPException, ValueError) as exc:
         return Outcome("error", clip(str(exc), 200))
     return Outcome("ok")
@@ -140,38 +155,41 @@ async def finalize_message(interaction, message, review: dict, *, lang: str, col
         log.warning("could not update review message: %s", exc)
 
 
-async def _remember_hash(sv, review: dict) -> None:
+async def _remember_hash(sv, g, review: dict) -> None:
     """After a rejection: store the image's perceptual hash so look-alikes are never queued again."""
     try:
-        if not (sv.cfg.hash_enabled and sv.hashes.enabled and review.get("thumb_url")):
+        if not (sv.cfg.hash_enabled and g.hashes.enabled and review.get("thumb_url")):
             return
-        fetch = sv.pipeline.fetch_bytes
+        fetch = g.pipeline.fetch_bytes
         data = await fetch(review["thumb_url"]) if fetch else None
         if not data:
             return
         value = await asyncio.to_thread(dhash_bytes, data)
         if value is None:
             return
-        sv.hashes.add(value)
-        await sv.repo.hash_add(f"{value:016x}", int(review["image_id"]))
+        g.hashes.add(value)
+        await g.repo.hash_add(f"{value:016x}", int(review["image_id"]))
     except Exception:
         log.exception("hash remember failed")
 
 
 async def handle_decision(interaction: discord.Interaction, *, accepted: bool) -> None:
     sv = interaction.client.sweetie
-    lang = sv.lang
-    if not can_review(interaction.user, sv.reviewer_roles):
+    if interaction.guild_id is None:
+        return
+    g = await sv.guilds.get(interaction.guild_id)
+    lang = g.lang
+    if not can_review(interaction.user, g.reviewer_roles):
         await interaction.response.send_message(t(lang, "review.no_permission"), ephemeral=True)
         return
 
     await interaction.response.defer()  # acknowledge; the message itself is edited at the end
     message = interaction.message
-    review = await sv.repo.get_review(message.id)
+    review = await g.repo.get_review(message.id)
     if review is None:
         await interaction.followup.send(t(lang, "review.not_found"), ephemeral=True)
         return
-    if not await sv.repo.claim_review(message.id):
+    if not await g.repo.claim_review(message.id):
         await interaction.followup.send(t(lang, "review.already"), ephemeral=True)
         return
 
@@ -179,34 +197,34 @@ async def handle_decision(interaction: discord.Interaction, *, accepted: bool) -
 
     if accepted:
         try:
-            outcome = await publish(sv, review)
+            outcome = await publish(interaction.client, g, review)
         except Exception as exc:  # never leave the request stuck in 'processing'
             log.exception("publish crashed")
             outcome = Outcome("error", clip(str(exc), 200))
         if outcome.status in {"changed", "gone"}:
-            await sv.repo.finish_review(message.id, "blocked")
+            await g.repo.finish_review(message.id, "blocked")
             await finalize_message(interaction, message, review, lang=lang, color=discord.Color.dark_grey(),
                                    footer=t(lang, "review.footer.blocked", reason=outcome.detail))
             return
         if outcome.status != "ok":
-            await sv.repo.release_review(message.id)
+            await g.repo.release_review(message.id)
             await interaction.followup.send(t(lang, "review.publish_failed", error=outcome.detail), ephemeral=True)
             return
 
-    await sv.repo.finish_review(message.id, "accepted" if accepted else "rejected")
+    await g.repo.finish_review(message.id, "accepted" if accepted else "rejected")
     try:
-        await sv.repo.record_decision(interaction.user.id, accepted)
+        await g.repo.record_decision(interaction.user.id, accepted)
     except Exception:
         log.exception("stats update failed")
     if sv.cfg.nb_enabled:
         tags = json.loads(review.get("tags") or "[]")
         try:
-            await sv.repo.nb_learn(tags, accepted)
-            sv.nb.learn(tags, accepted)
+            await g.repo.nb_learn(tags, accepted)
+            g.nb.learn(tags, accepted)
         except Exception:
             log.exception("learning update failed")
     if not accepted and sv.cfg.hash_enabled:
-        task = asyncio.create_task(_remember_hash(sv, review))
+        task = asyncio.create_task(_remember_hash(sv, g, review))
         _BACKGROUND.add(task)
         task.add_done_callback(_BACKGROUND.discard)
 
