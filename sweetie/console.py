@@ -9,7 +9,7 @@ COMMAND_SHEET = """\
   أول خطوة لكل سيرفر  setup #قناة-المراجعة #قناة-النشر (أدمن السيرفر)
   مالك البوت فقط      !backup  !restore  !sync
   مراجعة المحتوى     يتم تلقائياً كل بضع دقائق (أزرار قبول/رفض في قناة الإدارة)
-  التاغات            add_tag  block_tag  remove_tag  show_tags  block_bulk  include_mode
+  التاغات            add_tag  block_tag  remove_tag  show_tags  block_bulk  unblock_bulk  include_mode
   فلاتر إضافية       block_word  unblock_word  block_uploader  unblock_uploader  show_rules
   المراجعون          reviewer_add  reviewer_remove  reviewers
   الإحصائيات         stats [@عضو]   risky_tags (يتطلب NB_ENABLED=1)

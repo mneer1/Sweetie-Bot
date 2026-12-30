@@ -164,6 +164,11 @@ class GuildRepo:
     async def delete_tag(self, name: str) -> int:
         return await self.db.execute("DELETE FROM g_tags WHERE guild_id = ? AND tag_name = ?", (self.gid, name))
 
+    async def unblock_tags_bulk(self, names: list[str]) -> None:
+        """Delete several tags from the blocked list only; required tags are never touched."""
+        sql = "DELETE FROM g_tags WHERE guild_id = ? AND tag_name = ? AND tag_type = 'exclude'"
+        await self.db.transaction([(sql, (self.gid, name)) for name in names])
+
     # ------------------------------------------------------ words / uploaders
     async def list_words(self) -> list[str]:
         return [r["word"].lower() for r in await self.db.fetchall("SELECT word FROM g_words WHERE guild_id = ?", (self.gid,)) if r["word"]]

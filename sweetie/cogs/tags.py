@@ -129,6 +129,31 @@ class Tags(GuildCog):
         extra = g.t("tag.bulk_extra", skipped=skipped) if skipped else ""
         await ctx.send(g.t("tag.bulk_done", count=len(fresh), extra=extra))
 
+    @commands.hybrid_command(name="unblock_bulk", description="Unblock several comma-separated tags")
+    @commands.has_permissions(administrator=True)
+    async def unblock_bulk(self, ctx, *, tags_input: str) -> None:
+        g = await self.guild_ctx(ctx)
+        _, excluded = await self._current(g)
+        found: list[str] = []
+        missing: list[str] = []
+        for raw in tags_input.split(","):
+            tag, err = clean_tag(raw)
+            if err:
+                tag = raw.strip()  # report invalid entries back instead of dropping them silently
+            if not tag or tag in found or tag in missing:
+                continue
+            (found if not err and tag in excluded else missing).append(tag)
+        if found:
+            await g.repo.unblock_tags_bulk(found)
+            await g.rules_store.reload()
+            await ctx.send(g.t("tag.unbulk_done", count=len(found)))
+        else:
+            await ctx.send(g.t("tag.unbulk_none"))
+        # Long lists are split so no message exceeds Discord's 2000 characters.
+        for key, names in (("tag.unbulk_removed", found), ("tag.unbulk_missing", missing)):
+            for chunk in chunk_text(names, 1800):
+                await ctx.send(g.t(key, tags=chunk[:1800]))
+
     @commands.hybrid_command(name="show_tags", description="Show required and blocked tags")
     @commands.has_permissions(administrator=True)
     async def show_tags(self, ctx) -> None:

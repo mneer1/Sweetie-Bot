@@ -16,6 +16,7 @@ HELP = {
         "remove_tag": ("احذف تاغاً من المطلوبة أو المحظورة", "Remove a tag", "remove_tag rarity"),
         "show_tags": ("اعرض التاغات الحالية", "List tags", "show_tags"),
         "block_bulk": ("احظر عدة تاغات دفعة واحدة", "Block several tags", ""),
+        "unblock_bulk": ("ألغ حظر عدة تاغات دفعة واحدة (افصل بينها بفاصلة)", "Unblock several comma-separated tags", "unblock_bulk gore, grimdark"),
         "include_mode": ("any: يكفي تاغ واحد، all: يجب توفر الكل", "any = one tag is enough, all = every tag", "include_mode any"),
     }),
     "filters": ("🚫 فلاتر إضافية", "🚫 Extra filters", {
