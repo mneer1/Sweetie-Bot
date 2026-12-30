@@ -128,9 +128,10 @@ class Pipeline:
             if not verdict.ok:
                 self._count(st, verdict.reason)
                 continue
-            if undeliverable(image_tags(img)):
+            if undeliverable(image_tags(img), rules.allowed_ratings):
                 self._count(st, "rating")
                 continue
+
             if await self.repo.review_exists(int(img["id"])):
                 st.duplicates += 1
                 continue
@@ -217,7 +218,7 @@ class Pipeline:
                         last_id = iid
                         continue
 
-                    if undeliverable(image_tags(img)):
+                    if undeliverable(image_tags(img), rules.allowed_ratings):
                         self._count(st, "rating")
                         last_id = iid
                         continue

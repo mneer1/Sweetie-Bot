@@ -60,6 +60,7 @@ def parse_value(key: str, raw: str) -> Any:
 
 class RuntimeSettings:
     def __init__(self, cfg, repo) -> None:
+        self._cfg = cfg
         self._repo = repo
         self.values: dict[str, Any] = {
             "language": cfg.default_language,
@@ -89,8 +90,10 @@ class RuntimeSettings:
 
     @property
     def allowed_ratings_tuple(self) -> tuple:
-        return ("safe",)  # locked: no server can change it
-
+        # Controlled by the ALLOWED_RATINGS env var (config.Config.allowed_ratings).
+        # Not editable via /set — changing it requires a bot restart.
+        return tuple(self._cfg.allowed_ratings)
+    
     def __getattr__(self, name: str) -> Any:
         values = self.__dict__.get("values", {})
         if name in values:

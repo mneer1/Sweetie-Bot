@@ -6,8 +6,7 @@ import discord
 from discord.ext import commands
 
 from ..permissions import can_review
-from ..policy import UNDELIVERABLE_RATINGS
-
+from ..filters import RATING_ORDER, RATING_TAGS
 # category -> (title_ar, title_en, {command: (ar, en, example)})
 HELP = {
     "tags": ("🏷️ التاغات", "🏷️ Tags", {
@@ -140,9 +139,12 @@ class UI(commands.Cog):
                  f"{yes(sv.client.available)} Derpibooru API",
                  ("المطلوبة: " if ar else "Required: ") + (", ".join(rules.include.names) or "-"),
                  ("التصنيف: " if ar else "Ratings: ") + ", ".join(rules.allowed_ratings)]
-        bad = UNDELIVERABLE_RATINGS & (set(rules.include.names) | set(rules.allowed_ratings))
-        if bad:
-            lines.append(("⚠️ محفوظ لكن لا يُرسل: " if ar else "⚠️ Stored but never delivered: ") + ", ".join(sorted(bad)))
+                # تحذير فقط من التصنيفات التي دخلت قوائم include/exclude ولم تُضَف إلى allowed_ratings.
+        # مع ALLOWED_RATINGS=suggestive، لن يظهر أي تحذير عن "suggestive".
+        allowed = set(rules.allowed_ratings)
+        dead = (RATING_TAGS & (set(rules.include.names) | set(rules.exclude.names))) - allowed
+        if dead:
+            lines.append(("⚠️ محفوظ لكن لا يُرسل: " if ar else "⚠️ Stored but never delivered: ") + ", ".join(sorted(dead)))
         last = g.pipeline.last_stats
         lines.append(("آخر دورة: " if ar else "Last cycle: ") + (last.summary(g.lang) if last else "-"))
         await ctx.send("\n".join(lines)[:1900])

@@ -94,10 +94,10 @@ class Outcome:
 
 
 async def publish(bot, g, review: dict) -> Outcome:
-    """Re-check the post on the site (tags may have changed since it was queued), then publish to
-    the publish channel of the server `g`."""
+    """..."""
     sv, lang = bot.sweetie, g.lang
-    hit = undeliverable(json.loads(review.get("tags") or "[]"))
+    rules = g.rules_store.rules                                    # ← سطر جديد
+    hit = undeliverable(json.loads(review.get("tags") or "[]"), rules.allowed_ratings)
     if hit:
         return Outcome("changed", hit)
     if sv.client.available:
@@ -108,10 +108,10 @@ async def publish(bot, g, review: dict) -> Outcome:
         else:
             if fresh is None:
                 return Outcome("gone", t(lang, "review.outcome.gone"))
-            hit = undeliverable(image_tags(fresh))
+            hit = undeliverable(image_tags(fresh), rules.allowed_ratings)
             if hit:
                 return Outcome("changed", hit)
-            verdict = g.rules_store.rules.check(fresh)
+            verdict = rules.check(fresh)
             if not verdict.ok:
                 return Outcome("changed", t(lang, "review.outcome.changed",
                                             reason=t(lang, f"reason.{verdict.reason}"), detail=verdict.detail or "-"))
